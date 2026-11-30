@@ -123,6 +123,7 @@ CREATE TABLE IF NOT EXISTS deal_msgs(
     text TEXT,
     created_at BIGINT
 );
+ALTER TABLE deal_msgs ADD COLUMN IF NOT EXISTS to_id BIGINT;
 CREATE INDEX IF NOT EXISTS deal_msgs_deal_idx ON deal_msgs(deal_id);
 CREATE TABLE IF NOT EXISTS req_channels(
     chat TEXT PRIMARY KEY,
@@ -640,10 +641,15 @@ async def show_seller(msg: Message, uid: int):
         f"🪪 <b>پروفایل فروشنده</b>\n{badge}🆔 کد فروشنده: <code>{code}</code>\n🏪 می‌فروشه: {shop}\n"
         f"✅ {sold} فروش موفق\n{rate_txt}\n"
         + (f"📅 عضو از {since}\n" if since != "-" else "")
-        + "\n🔒 برای خرید امن از این فروشنده، ازش بخواه معامله‌ی ضمانتی بسازه و لینکش رو برات بفرسته؛ "
-        "پولت تا وقتی خودت تأیید نکنی به او نمی‌رسه."
+        + "\n🔒 پولت تا وقتی خودت تأیید نکنی به فروشنده نمی‌رسه."
     )
-    markup = None  # عمداً بدون دکمه‌ی پیام مستقیم و بدون یوزرنیم: خریدار نباید بتونه از بات بیرون بره
+    # بدون یوزرنیم؛ ارتباط فقط از داخل بات (ناشناس) انجام می‌شه
+    markup = None
+    if msg.chat.id != uid:
+        markup = kb(
+            [("🛒 خرید امن از این فروشنده", f"buyfrom:{uid}", "success")],
+            [("📩 پیام ناشناس به فروشنده", f"ask:{uid}")],
+        )
     await msg.answer(text, reply_markup=markup)
 
 
@@ -1032,8 +1038,10 @@ def deal_actions(d, uid):
     i, st = d["id"], d["status"]
     is_seller, is_buyer = uid == d["seller_id"], uid == d["buyer_id"]
     rows = []
+    if is_seller and st == "created" and d["buyer_id"]:  # خریدار برای این فروشنده معامله ساخته
+        rows.append([("✅ قبول می‌کنم", f"sacc:{i}", "success")])
     if is_seller and st in ("created", "accepted"):
-        rows.append([("❌ لغو معامله", f"cancel:{i}")])
+        rows.append([("❌ لغو معامله" if st == "accepted" or not d["buyer_id"] else "❌ رد می‌کنم", f"cancel:{i}")])
     if is_buyer and st == "created":
         rows.append([("❌ لغو معامله", f"cancel:{i}")])
     if is_buyer and st == "accepted":
@@ -1139,7 +1147,7 @@ async def accept(c: CallbackQuery, bot: Bot):
     if await is_banned(c.from_user.id):
         return await c.answer()
     d = await get_deal(int(c.data.split(":")[1]))
-    if not d or d["seller_id"] is None or d["seller_id"] == c.from_user.id:
+    if not d or d["seller_id"] is None or d["buyer_id"] is not None or d["seller_id"] == c.from_user.id:
         return await c.answer("امکان‌پذیر نیست.", show_alert=True)
     if await is_banned(d["seller_id"]):
         return await c.answer("این معامله دیگه فعال نیست.", show_alert=True)
@@ -1364,6 +1372,7 @@ HELP_ADMIN = (
     "/banned — لیست مسدودها\n"
     "/setvip <code>id یا @username</code> <code>روز</code> — ویژه کردن دستی (۰ = برداشتن)\n"
     "/export — خروجی CSV همین الان\n"
+    "/prechat — پیام‌های ناشناس قبل از معامله‌ی یک کاربر (برای شکایت)\n"
     "/broadcast — پیام همگانی (اطلاعیه یا تبلیغ با درصد مخاطب)\n"
     "/channels — اضافه/حذف کانال‌های عضویت اجباری\n"
     "/wipedb — پاک‌کردن کامل دیتابیس (با تأیید دو مرحله‌ای)\n\n"
@@ -1677,6 +1686,7 @@ class AdminFlow(StatesGroup):
     unban = State()
     bc_wait = State()
     ch_add = State()
+    prechat = State()
 
 
 # ---- پیدا کردن کاربر به هر روشی که ادمین راحت‌تره ----
@@ -1781,6 +1791,43 @@ async def unban_target(m: Message, state: FSMContext):
     await state.clear()
     await execute("UPDATE users SET banned=0 WHERE id=$1", uid)
     await m.answer(f"✅ مسدودی کاربر <code>{uid}</code> برداشته شد.")
+
+
+# ---- گزارش پیام‌های ناشناس قبل از معامله (برای رسیدگی به شکایت) ----
+async def show_prechat(m: Message, uid: int):
+    rows = await fetch(
+        "SELECT * FROM deal_msgs WHERE kind='prechat' AND (from_id=$1 OR to_id=$1) ORDER BY id DESC LIMIT 40", uid
+    )
+    if not rows:
+        return await m.answer("پیام ناشناسی برای این کاربر ثبت نشده.")
+    lines = [f"📩 آخرین پیام‌های ناشناس کاربر <code>{uid}</code> ({len(rows)} مورد، قدیمی به جدید):\n"]
+    for r in reversed(rows):
+        a = await user_tag(r["from_id"], True)
+        b = await user_tag(r["to_id"], True) if r["to_id"] else "?"
+        lines.append(f"{fmt_ts(r['created_at'])}\n{a} ➜ {b}\n{esc(r['text'])}\n")
+    text = "\n".join(lines)
+    for i in range(0, len(text), 3800):
+        await m.answer(text[i:i + 3800])
+
+
+@admin_router.message(Command("prechat"))
+async def prechat_cmd(m: Message, command: CommandObject, state: FSMContext):
+    arg = (command.args or "").strip()
+    uid = await resolve_target(m, arg) if arg else None
+    if not uid:
+        await state.set_state(AdminFlow.prechat)
+        return await m.answer("📩 <b>پیام‌های ناشناس کدوم کاربر؟</b>\n\n" + TARGET_HELP)
+    await state.clear()
+    await show_prechat(m, uid)
+
+
+@admin_router.message(AdminFlow.prechat, NOT_CMD)
+async def prechat_target(m: Message, state: FSMContext):
+    uid = await resolve_target(m, m.text or "")
+    if not uid:
+        return await m.answer("کاربر پیدا نشد.\n\n" + TARGET_HELP)
+    await state.clear()
+    await show_prechat(m, uid)
 
 
 # ---- پیام همگانی: اطلاعیه و تبلیغ (با درصد مخاطب) ----
@@ -2248,6 +2295,7 @@ async def new_buy(x, state: FSMContext):
     if await is_banned(x.from_user.id):
         return
     await state.set_state(BuyDeal.title)
+    await state.update_data(seller_id=None)
     await msg.answer(
         "🛒 <b>خرید امن</b>\nاگه به فروشنده اعتماد نداری، تو معامله رو بساز؛ پولت پیش ما امانت می‌مونه "
         "و تا خودت تأیید نکنی به فروشنده نمی‌رسه.\n\n"
@@ -2270,18 +2318,45 @@ async def bd_amount(m: Message, state: FSMContext, bot: Bot):
     if not amount or amount < MIN_AMOUNT:
         return await m.answer(f"مبلغ معتبر وارد کن (حداقل {money(MIN_AMOUNT)}).")
     data = await state.get_data()
+    sid = data.get("seller_id")
+    if sid:
+        su = await get_user(sid)
+        if not su or su["banned"] or sid == m.from_user.id:
+            await state.clear()
+            return await m.answer("این فروشنده در دسترس نیست.")
+        if su["deals_done"] < NEW_SELLER_DEALS and amount > NEW_SELLER_LIMIT:
+            return await m.answer(
+                f"این فروشنده تازه‌کاره و تا {NEW_SELLER_DEALS} معامله‌ی موفق سقف معامله‌اش {money(NEW_SELLER_LIMIT)} است. "
+                "مبلغ کمتری وارد کن."
+            )
     await state.clear()
     fee = round(amount * FEE_PERCENT / 100)
     row = await fetchrow(
         "INSERT INTO deals(seller_id,buyer_id,title,amount,fee,status,created_at) "
-        "VALUES(NULL,$1,$2,$3,$4,'created',$5) RETURNING id",
-        m.from_user.id, data["title"], amount, fee, int(time.time()),
+        "VALUES($1,$2,$3,$4,$5,'created',$6) RETURNING id",
+        sid, m.from_user.id, data["title"], amount, fee, int(time.time()),
     )
     deal_id = row["id"]
+    d = await get_deal(deal_id)
+    if sid:  # خریدار از روی پروفایل یه فروشنده‌ی مشخص معامله ساخته
+        await m.answer(
+            await deal_text(d)
+            + "\n\n✅ معامله برای فروشنده فرستاده شد. بعد از قبول کردنش، دستور واریز برات می‌آد.\n"
+            f"💳 مبلغ قابل پرداخت تو: <b>{money(amount + fee)}</b>",
+            reply_markup=kb([("❌ لغو معامله", f"cancel:{deal_id}")]),
+        )
+        await notify(
+            bot, sid,
+            f"🛒 یه خریدار برات معامله ساخته:\n\n{await deal_text(d)}\n\n"
+            f"💰 مبلغی که بعد از تکمیل دریافت می‌کنی: <b>{money(amount)}</b>\n"
+            "پول خریدار پیش ما امانته و بعد از تأیید خریدار به تو می‌رسه.",
+            kb([("✅ قبول می‌کنم", f"sacc:{deal_id}", "success")], [("❌ رد می‌کنم", f"cancel:{deal_id}")]),
+        )
+        return
     me = await bot.get_me()
     link = f"https://t.me/{me.username}?start=deal_{deal_id}"
     await m.answer(
-        await deal_text(await get_deal(deal_id))
+        await deal_text(d)
         + f"\n\n🔗 این لینک رو برای فروشنده بفرست تا قبول کنه:\n{link}\n\n"
         f"💳 مبلغ قابل پرداخت تو بعد از قبول فروشنده: <b>{money(amount + fee)}</b>",
         reply_markup=kb([("❌ لغو معامله", f"cancel:{deal_id}")]),
@@ -2295,7 +2370,7 @@ async def seller_accept(c: CallbackQuery, state: FSMContext):
     if await is_banned(uid):
         return await c.answer()
     d = await get_deal(int(c.data.split(":")[1]))
-    if not d or d["status"] != "created" or d["seller_id"] is not None or d["buyer_id"] == uid:
+    if not d or d["status"] != "created" or d["seller_id"] not in (None, uid) or d["buyer_id"] == uid:
         return await c.answer("این معامله دیگه در دسترس نیست.", show_alert=True)
     if await is_banned(d["buyer_id"]):
         return await c.answer("این معامله دیگه فعال نیست.", show_alert=True)
@@ -2317,7 +2392,7 @@ async def seller_payout(m: Message, state: FSMContext, bot: Bot):
     await state.clear()
     res = await execute(
         "UPDATE deals SET seller_id=$2, payout_info=$3, status='accepted' "
-        "WHERE id=$1 AND status='created' AND seller_id IS NULL",
+        "WHERE id=$1 AND status='created' AND (seller_id IS NULL OR seller_id=$2)",
         i, m.from_user.id, m.text.strip(),
     )
     if res != "UPDATE 1":
@@ -2494,6 +2569,88 @@ async def deal_log(c: CallbackQuery, bot: Bot):
         await asyncio.sleep(0.05)
 
 
+# ------------------------------ خرید از روی پروفایل و پیام ناشناس قبل از معامله ------------------------------
+class PreChat(StatesGroup):
+    text = State()
+
+
+_last_pre: dict = {}  # uid -> زمان آخرین پیام (ضدِ اسپم)
+
+
+@router.callback_query(F.data.startswith("buyfrom:"))
+async def buy_from(c: CallbackQuery, state: FSMContext):
+    sid = int(c.data.split(":")[1])
+    su = await get_user(sid)
+    if not su or su["banned"] or sid == c.from_user.id:
+        return await c.answer("این فروشنده در دسترس نیست.", show_alert=True)
+    await c.answer()
+    await upsert_user(c.from_user)
+    await state.set_state(BuyDeal.title)
+    await state.update_data(seller_id=sid)
+    shop = esc(su["shop_desc"]) if su["shop_desc"] else "—"
+    await c.message.answer(
+        f"🛒 <b>خرید امن از فروشنده‌ی {su['public_code']}</b> (می‌فروشه: {shop})\n"
+        "پولت پیش ما امانت می‌مونه و تا خودت تأیید نکنی به فروشنده نمی‌رسه.\n\n"
+        "📌 دقیقاً چی می‌خوای بخری؟ (مثلا: اکانت COD Mobile لول ۱۵۰، ۴ اسکین Legendary)"
+    )
+
+
+@router.callback_query(F.data.startswith("ask:"))
+async def ask_seller(c: CallbackQuery, state: FSMContext):
+    sid = int(c.data.split(":")[1])
+    su = await get_user(sid)
+    if not su or su["banned"] or sid == c.from_user.id:
+        return await c.answer("این فروشنده در دسترس نیست.", show_alert=True)
+    await c.answer()
+    await upsert_user(c.from_user)
+    await state.set_state(PreChat.text)
+    await state.update_data(to=sid)
+    await c.message.answer(
+        "📩 سؤالت رو بنویس؛ ناشناس برای فروشنده می‌رسه و جوابش هم همین‌جا برات می‌آد.\n"
+        "(آیدی تلگرام، لینک پیام‌رسان و شماره‌ی تماس مجاز نیست.) لغو: /cancel"
+    )
+
+
+@router.callback_query(F.data.startswith("preply:"))
+async def pre_reply(c: CallbackQuery, state: FSMContext):
+    to = int(c.data.split(":")[1])
+    tu = await get_user(to)
+    if not tu or tu["banned"]:
+        return await c.answer("این کاربر در دسترس نیست.", show_alert=True)
+    await c.answer()
+    await state.set_state(PreChat.text)
+    await state.update_data(to=to)
+    await c.message.answer("↩️ جوابت رو بنویس؛ ناشناس می‌رسه. لغو: /cancel")
+
+
+@router.message(PreChat.text, F.text, NOT_CMD)
+async def pre_text(m: Message, state: FSMContext, bot: Bot):
+    to = (await state.get_data()).get("to")
+    tu = await get_user(to) if to else None
+    if not tu or tu["banned"]:
+        await state.clear()
+        return await m.answer("این کاربر در دسترس نیست.")
+    now = time.time()
+    if now - _last_pre.get(m.from_user.id, 0) < 8:
+        return await m.answer("یه کم صبر کن و دوباره بفرست.")
+    text = m.text.strip()[:1000]
+    if has_contact(text):
+        return await m.answer("⛔️ آیدی تلگرام، لینک پیام‌رسان و شماره‌ی تماس مجاز نیست. بدون اون‌ها دوباره بنویس.")
+    _last_pre[m.from_user.id] = now
+    await execute(
+        "INSERT INTO deal_msgs(deal_id, from_id, to_id, kind, chat_id, msg_id, text, created_at) VALUES(0,$1,$2,'prechat',$3,$4,$5,$6)",
+        m.from_user.id, to, m.chat.id, m.message_id, text, int(now),
+    )
+    code = await ensure_code(m.from_user.id)
+    ok = await notify(
+        bot, to,
+        f"📩 پیام ناشناس از 🆔 <code>{code}</code>:\n\n{esc(text)}",
+        kb([("↩️ پاسخ", f"preply:{m.from_user.id}")]),
+    )
+    await state.clear()
+    await m.answer("✅ پیامت رسید؛ جواب همین‌جا برات می‌آد." if ok else "⚠️ پیام نرسید (طرف مقابل بات رو بلاک کرده).")
+
+
 # ------------------------------ هندلرهای جانبی (حتماً آخر از همه ثبت بشن) ------------------------------
 @router.message(F.chat.type == "private", F.content_type.in_({ContentType.PHOTO, ContentType.DOCUMENT}))
 async def receipt_without_state(m: Message, bot: Bot):
@@ -2568,6 +2725,7 @@ ADMIN_COMMANDS = [
     ("banned", "لیست مسدودها"),
     ("setvip", "ویژه کردن یا برداشتن ویژه"),
     ("export", "خروجی CSV همین الان"),
+    ("prechat", "پیام‌های ناشناس یک کاربر"),
     ("broadcast", "پیام همگانی: اطلاعیه یا تبلیغ"),
     ("channels", "مدیریت کانال‌های عضویت اجباری"),
     ("wipedb", "پاک کردن دیتابیس (دو مرحله‌ای)"),
