@@ -23,12 +23,21 @@ import asyncpg
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
-from aiogram.enums import ParseMode
+from aiogram.enums import ContentType, ParseMode
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton, Message
+from aiogram.types import (
+    BotCommand,
+    BotCommandScopeChat,
+    BotCommandScopeDefault,
+    BufferedInputFile,
+    CallbackQuery,
+    InlineKeyboardButton,
+    MenuButtonCommands,
+    Message,
+)
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 # ----------------------------- تنظیمات -----------------------------
@@ -231,8 +240,10 @@ def kb(*rows):
 async def notify(bot: Bot, uid: int, text: str, markup=None):
     try:
         await bot.send_message(uid, text, reply_markup=markup)
+        return True
     except Exception as e:  # کاربر بات رو بلاک کرده و ...
         logging.warning("notify %s failed: %s", uid, e)
+        return False
 
 
 async def notify_admins(bot: Bot, text: str, markup=None):
@@ -261,11 +272,13 @@ def main_menu():
 
 
 @router.message(CommandStart())
-async def start(m: Message, command: CommandObject, state: FSMContext):
+async def start(m: Message, command: CommandObject, state: FSMContext, bot: Bot):
     await state.clear()
     await upsert_user(m.from_user)
     if await is_banned(m.from_user.id):
         return
+    if m.from_user.id in ADMIN_IDS:
+        await set_admin_menu(bot, m.from_user.id)  # منوی همبرگری ادمین (بعد از اولین /start فعال می‌شه)
     arg = command.args or ""
     if arg.startswith("deal_") and arg[5:].isdigit():
         d = await get_deal(int(arg[5:]))
@@ -288,6 +301,12 @@ async def start(m: Message, command: CommandObject, state: FSMContext):
         "سلام 👋\nاینجا معامله‌ی امن انجام می‌دی: پول پیش بات امانت می‌مونه تا خریدار تحویل رو تأیید کنه.",
         reply_markup=main_menu(),
     )
+
+
+@router.message(Command("cancel"))
+async def cancel_state(m: Message, state: FSMContext):
+    await state.clear()
+    await m.answer("مرحله‌ی جاری لغو شد.", reply_markup=main_menu())
 
 
 @router.callback_query(F.data == "mine")
@@ -442,25 +461,36 @@ async def paid(c: CallbackQuery, state: FSMContext):
     await c.answer()
 
 
-@router.message(Receipt.wait, F.photo | F.document)
+@router.message(Receipt.wait, F.content_type.in_({ContentType.PHOTO, ContentType.DOCUMENT}))
 async def got_receipt(m: Message, state: FSMContext, bot: Bot):
     deal_id = (await state.get_data())["deal_id"]
     await state.clear()
+    await submit_receipt(m, bot, deal_id)
+
+
+async def submit_receipt(m: Message, bot: Bot, deal_id: int):
+    """ثبت رسید و ارسال برای ادمین‌ها. هم از مسیر دکمه و هم از مسیر ارسال مستقیم عکس استفاده می‌شه."""
     d = await get_deal(deal_id)
     if not d or m.from_user.id != d["buyer_id"]:
-        return
-    if not await set_status(deal_id, ["accepted", "paying"], "paying"):
+        return await m.answer("این معامله پیدا نشد یا مال شما نیست.")
+    ok = await set_status(deal_id, ["accepted", "paying"], "paying")
+    d = await get_deal(deal_id)
+    if not ok:
         return await m.answer("وضعیت معامله اجازه نمی‌ده.")
     await m.answer("رسید دریافت شد. بعد از تأیید ادمین به هر دو طرف خبر می‌دیم ⏳")
     total = d["amount"] + d["fee"]
     markup = kb([("✅ واریز تأیید شد", f"adm_ok:{deal_id}"), ("❌ رد رسید", f"adm_no:{deal_id}")])
     text = f"رسید معامله #{deal_id}\nمبلغ مورد انتظار: <b>{money(total)}</b>\n\n{await deal_text(d)}"
+    delivered = 0
     for aid in ADMIN_IDS:
         try:
             await m.copy_to(aid)
         except Exception as e:
             logging.warning("copy to admin failed: %s", e)
-        await notify(bot, aid, text, markup)
+        if await notify(bot, aid, text, markup):
+            delivered += 1
+    if not delivered:
+        logging.error("receipt of deal %s reached NO admin; every admin must /start the bot once", deal_id)
 
 
 @router.message(Receipt.wait)
@@ -542,8 +572,10 @@ async def resolve(m: Message, command: CommandObject, bot: Bot):
 
 @router.message(Command("deal"))
 async def admin_deal(m: Message, command: CommandObject):
-    if m.from_user.id not in ADMIN_IDS or not (command.args or "").isdigit():
+    if m.from_user.id not in ADMIN_IDS:
         return
+    if not (command.args or "").isdigit():
+        return await m.answer("فرمت: /deal شماره‌ی معامله")
     d = await get_deal(int(command.args))
     if not d:
         return await m.answer("پیدا نشد.")
@@ -929,6 +961,38 @@ async def rate(c: CallbackQuery):
         await c.answer("قبلا امتیاز دادی.", show_alert=True)
 
 
+# ------------------------------ هندلرهای جانبی (حتماً آخر از همه ثبت بشن) ------------------------------
+@router.message(F.chat.type == "private", F.content_type.in_({ContentType.PHOTO, ContentType.DOCUMENT}))
+async def receipt_without_state(m: Message, bot: Bot):
+    """رسید بدون زدن دکمه‌ی «واریز کردم» رسیده (یا وضعیت مکالمه بعد از ری‌استارت پاک شده)."""
+    rows = await fetch(
+        "SELECT * FROM deals WHERE buyer_id=$1 AND status IN ('accepted','paying') ORDER BY id DESC LIMIT 5",
+        m.from_user.id,
+    )
+    if not rows:
+        return await m.answer("معامله‌ای ندارم که منتظر رسید واریز شما باشه.", reply_markup=main_menu())
+    if len(rows) == 1:
+        return await submit_receipt(m, bot, rows[0]["id"])
+    markup = kb(*[[(f"#{d['id']} | {money(d['amount'] + d['fee'])}", f"paid:{d['id']}")] for d in rows])
+    await m.answer(
+        "چند معامله‌ی منتظر واریز داری. اول معامله‌ی مربوط به این رسید رو انتخاب کن، بعد عکس رو دوباره بفرست:",
+        reply_markup=markup,
+    )
+
+
+@router.message(F.chat.type == "private")
+async def fallback_message(m: Message):
+    await m.answer(
+        "متوجه نشدم 🤔 از منوی زیر استفاده کن. اگه وسط یه مرحله‌ای، /cancel رو بزن.",
+        reply_markup=main_menu(),
+    )
+
+
+@router.callback_query()
+async def fallback_callback(c: CallbackQuery):
+    await c.answer("این دکمه دیگه معتبر نیست؛ /start رو بزن.", show_alert=True)
+
+
 # ------------------------------ یادآور مهلت بررسی ------------------------------
 async def reminder_loop(bot: Bot):
     """اگه خریدار بعد از مهلت جوابی نداد، به ادمین خبر بده (تصمیم دست ادمینه)."""
@@ -949,6 +1013,44 @@ async def reminder_loop(bot: Bot):
 
 
 # ------------------------------ اجرا ------------------------------
+# ---- منوی همبرگری (لیست دستورهای تلگرام) ----
+USER_COMMANDS = [
+    ("start", "شروع / منوی اصلی"),
+    ("new", "ساخت معامله‌ی جدید (فروشنده)"),
+    ("mydeals", "معامله‌های من"),
+    ("cancel", "لغو مرحله‌ی جاری"),
+]
+ADMIN_COMMANDS = [
+    ("stats", "آمار کلی"),
+    ("queue", "رسیدهای منتظر تأیید و اختلاف‌ها"),
+    ("deal", "جزئیات یک معامله"),
+    ("resolve", "حل اختلاف معامله"),
+    ("user", "اطلاعات کاربر"),
+    ("ban", "مسدود کردن کاربر"),
+    ("unban", "رفع مسدودی کاربر"),
+    ("banned", "لیست مسدودها"),
+    ("export", "خروجی CSV همین الان"),
+    ("admin", "راهنمای دستورهای مدیریت"),
+]
+
+
+async def set_admin_menu(bot: Bot, admin_id: int):
+    cmds = [BotCommand(command=c, description=d) for c, d in ADMIN_COMMANDS + USER_COMMANDS]
+    try:
+        await bot.set_my_commands(cmds, scope=BotCommandScopeChat(chat_id=admin_id))
+    except Exception as e:  # تا ادمین یک بار بات رو /start نکرده باشه تلگرام خطا می‌ده
+        logging.warning("admin menu for %s not set yet: %s", admin_id, e)
+
+
+async def set_menus(bot: Bot):
+    await bot.set_my_commands(
+        [BotCommand(command=c, description=d) for c, d in USER_COMMANDS], scope=BotCommandScopeDefault()
+    )
+    await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+    for aid in ADMIN_IDS:
+        await set_admin_menu(bot, aid)
+
+
 async def init_db():
     global pool
     last_err = None
@@ -978,6 +1080,10 @@ async def main():
     await init_db()
     session = AiohttpSession(proxy=PROXY) if PROXY else None
     bot = Bot(BOT_TOKEN, session=session, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    try:
+        await set_menus(bot)
+    except Exception as e:
+        logging.warning("set menus failed: %s", e)
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(admin_router)  # قبل از router تا دستورهای ادمین همیشه اولویت داشته باشن
     dp.include_router(router)
