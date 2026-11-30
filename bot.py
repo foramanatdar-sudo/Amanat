@@ -16,6 +16,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import time
 from datetime import datetime, timedelta
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -105,6 +106,9 @@ CREATE TABLE IF NOT EXISTS meta(
 ALTER TABLE deals ADD COLUMN IF NOT EXISTS completed_at BIGINT;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS joined_at BIGINT;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS featured_until BIGINT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS public_code TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS shop_desc TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS users_public_code_idx ON users(public_code);
 CREATE TABLE IF NOT EXISTS vip_orders(
     id BIGSERIAL PRIMARY KEY,
     user_id BIGINT NOT NULL,
@@ -204,6 +208,7 @@ async def upsert_user(u) -> None:
         u.full_name,
         int(time.time()),
     )
+    await ensure_code(u.id)
 
 
 async def get_user(uid: int):
@@ -315,8 +320,11 @@ async def start(m: Message, command: CommandObject, state: FSMContext, bot: Bot)
     if m.from_user.id in ADMIN_IDS:
         await set_admin_menu(bot, m.from_user.id)  # منوی همبرگری ادمین (بعد از اولین /start فعال می‌شه)
     arg = command.args or ""
-    if arg.startswith("seller_") and arg[7:].isdigit():
-        return await show_seller(m, int(arg[7:]))
+    if arg.startswith("seller_") and valid_start_arg(arg):
+        row = await fetchrow("SELECT id FROM users WHERE public_code=$1", arg[7:])
+        if not row:
+            return await m.answer("این فروشنده پیدا نشد.")
+        return await show_seller(m, row["id"])
     if arg.startswith("deal_") and arg[5:].isdigit():
         d = await get_deal(int(arg[5:]))
         if not d:
@@ -341,12 +349,51 @@ async def start(m: Message, command: CommandObject, state: FSMContext, bot: Bot)
 
 
 # ------------------------------ ویترین فروشنده‌ها، کارت اعتبار و جایگاه ویژه ------------------------------
-_START_ARG = re.compile(r"(deal|seller)_\d{1,15}")
+_START_ARG = re.compile(r"(deal_\d{1,15}|seller_[A-Z2-9]{6})")
+_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # بدون حروف و اعداد شبیه هم (O/0، I/1)
 SHOWCASE_PER_PAGE = 8
 
 
 class VipReceipt(StatesGroup):
     wait = State()
+
+
+def new_code() -> str:
+    return "".join(secrets.choice(_CODE_ALPHABET) for _ in range(6))
+
+
+async def ensure_code(uid: int) -> str:
+    """کد عمومی و ناشناس فروشنده؛ جای یوزرنیم و آیدی عددی نمایش داده می‌شه و از روش نمی‌شه کاربر رو پیدا کرد."""
+    row = await fetchrow("SELECT public_code FROM users WHERE id=$1", uid)
+    if row and row["public_code"]:
+        return row["public_code"]
+    for _ in range(8):
+        try:
+            await execute("UPDATE users SET public_code=$2 WHERE id=$1 AND public_code IS NULL", uid, new_code())
+        except asyncpg.UniqueViolationError:
+            continue
+        row = await fetchrow("SELECT public_code FROM users WHERE id=$1", uid)
+        if row and row["public_code"]:
+            return row["public_code"]
+    raise RuntimeError("could not assign public code")
+
+
+async def backfill_codes():
+    for r in await fetch("SELECT id FROM users WHERE public_code IS NULL"):
+        await ensure_code(r["id"])
+
+
+def valid_shop_desc(raw: str):
+    """توضیح «چی می‌فروشی» رو بررسی می‌کنه؛ راه ارتباطی (یوزرنیم، لینک، شماره) قبول نیست تا خریدار از بات بیرون نره."""
+    t = " ".join(raw.split())
+    if not 3 <= len(t) <= 80:
+        return None, "توضیح باید بین ۳ تا ۸۰ حرف باشه."
+    low = t.lower()
+    if "@" in t or any(x in low for x in ("t.me", "http", "www.", ".com", ".ir", ".me")):
+        return None, "توی توضیح یوزرنیم، لینک یا آدرس سایت نذار؛ فقط بنویس چی می‌فروشی."
+    if re.search(r"\d{7,}", t.translate(_FA_DIGITS)):
+        return None, "توی توضیح شماره‌ی تماس یا کارت نذار؛ فقط بنویس چی می‌فروشی."
+    return t, ""
 
 
 def valid_start_arg(a: str) -> bool:
@@ -371,11 +418,11 @@ async def seller_stats(uid: int):
 async def showcase_rows(page: int):
     # ترتیب: اول جایگاه‌های ویژه، بعد امتیاز (با وزن‌دهی که یک رأی ۵ از ۵ نفر اول نشه)، بعد تعداد فروش
     return await fetch(
-        "SELECT u.id, u.username, u.featured_until, COUNT(DISTINCT d.id) AS sold, "
+        "SELECT u.id, u.public_code, u.shop_desc, u.featured_until, COUNT(DISTINCT d.id) AS sold, "
         "COALESCE(AVG(r.score),0)::float AS rating, COUNT(r.score) AS votes "
         "FROM users u JOIN deals d ON d.seller_id=u.id AND d.status='completed' "
         "LEFT JOIN ratings r ON r.deal_id=d.id AND r.target_id=u.id "
-        "WHERE u.banned=0 AND u.username IS NOT NULL "
+        "WHERE u.banned=0 AND u.public_code IS NOT NULL AND u.shop_desc IS NOT NULL "
         "GROUP BY u.id HAVING COUNT(DISTINCT d.id) >= $1 "
         "ORDER BY (COALESCE(u.featured_until,0) > $2) DESC, "
         "((COALESCE(SUM(r.score),0) + 12.0) / (COUNT(r.score) + 3)) DESC, COUNT(DISTINCT d.id) DESC, u.id "
@@ -393,8 +440,8 @@ async def vip_taken() -> int:
 
 async def vip_eligible(uid: int):
     u = await get_user(uid)
-    if not u or not u["username"]:
-        return False, "برای ویژه شدن باید توی تلگرام یوزرنیم (@username) داشته باشی."
+    if not u or not u["shop_desc"]:
+        return False, "اول بنویس چی می‌فروشی تا خریدارها بدونن با کی طرفن:\n/mystore"
     active = vip_active(u)
     sold, _, _ = await seller_stats(uid)
     if sold < VIP_MIN_DEALS and not active:
@@ -428,7 +475,7 @@ def _star(d, cx, cy, r, fill):
     d.polygon(pts, fill=fill)
 
 
-def make_card_png(username: str, sold: int, rating: float, votes: int, featured: bool, since: str, bot_username: str):
+def make_card_png(code: str, sold: int, rating: float, votes: int, featured: bool, since: str, bot_username: str):
     if Image is None:
         return None
     W, H, M = 1012, 638, 28
@@ -473,7 +520,7 @@ def make_card_png(username: str, sold: int, rating: float, votes: int, featured:
     d.text((56 + 5 * 62 + 14, 450), txt, font=_font(28), fill=soft)
 
     size = 54
-    name = f"@{username}"
+    name = f"ID {code}"
     while size > 28 and d.textlength(name, font=_font(size, True)) > W - 112:
         size -= 4
     d.text((56, 520), name, font=_font(size, True), fill=white)
@@ -499,22 +546,19 @@ async def show_seller(msg: Message, uid: int):
     if not u or u["banned"]:
         return await msg.answer("این فروشنده پیدا نشد.")
     sold, rating, votes = await seller_stats(uid)
-    uname = f"@{esc(u['username'])}" if u["username"] else esc(u["name"])
+    code = await ensure_code(uid)
+    shop = esc(u["shop_desc"]) if u["shop_desc"] else "هنوز ثبت نکرده"
     badge = "👑 فروشنده‌ی ویژه (جایگاه پولی)\n" if vip_active(u) else ""
     rate_txt = f"⭐ {rating:.1f} از {votes} رأی" if votes else "هنوز امتیازی ندارد"
     since = fmt_ts(u["joined_at"])[:10]
     text = (
-        f"🪪 <b>پروفایل فروشنده</b>\n{badge}{uname}\n"
+        f"🪪 <b>پروفایل فروشنده</b>\n{badge}🆔 کد فروشنده: <code>{code}</code>\n🏪 می‌فروشه: {shop}\n"
         f"✅ {sold} فروش موفق\n{rate_txt}\n"
         + (f"📅 عضو از {since}\n" if since != "-" else "")
         + "\n🔒 برای خرید امن از این فروشنده، ازش بخواه معامله‌ی ضمانتی بسازه و لینکش رو برات بفرسته؛ "
         "پولت تا وقتی خودت تأیید نکنی به او نمی‌رسه."
     )
-    markup = None
-    if u["username"]:
-        b = InlineKeyboardBuilder()
-        b.row(InlineKeyboardButton(text="💬 پیام به فروشنده", url=f"https://t.me/{u['username']}"))
-        markup = b.as_markup()
+    markup = None  # عمداً بدون دکمه‌ی پیام مستقیم و بدون یوزرنیم: خریدار نباید بتونه از بات بیرون بره
     await msg.answer(text, reply_markup=markup)
 
 
@@ -536,13 +580,14 @@ async def my_card(x, bot: Bot):
         await x.answer()
     uid = x.from_user.id
     u = await get_user(uid)
-    if not u or not u["username"]:
-        return await msg.answer("برای ساخت کارت اعتبار باید توی تلگرام یوزرنیم (@username) داشته باشی. از تنظیمات تلگرام یکی بساز و دوباره بزن.")
+    if not u:
+        return await msg.answer("کاربر پیدا نشد؛ اول /start رو بزن.")
     sold, rating, votes = await seller_stats(uid)
     if sold == 0:
         return await msg.answer("کارت اعتبارت بعد از اولین فروش موفقت ساخته می‌شه 🪪")
     me = await bot.get_me()
-    link = f"https://t.me/{me.username}?start=seller_{uid}"
+    code = await ensure_code(uid)
+    link = f"https://t.me/{me.username}?start=seller_{code}"
     rate_txt = f"⭐ {rating:.1f} ({votes} رأی)" if votes else "هنوز رأیی نگرفتی"
     caption = (
         f"🪪 <b>کارت اعتبار شما</b>\n✅ {sold} فروش موفق | {rate_txt}\n\n"
@@ -552,13 +597,15 @@ async def my_card(x, bot: Bot):
     png = None
     try:
         since = datetime.fromtimestamp(u["joined_at"], TZ).strftime("%Y-%m") if u["joined_at"] else ""
-        png = make_card_png(u["username"], sold, rating, votes, vip_active(u), since, me.username)
+        png = make_card_png(code, sold, rating, votes, vip_active(u), since, me.username)
     except Exception as e:
         logging.exception("card render failed: %s", e)
     if png:
         await msg.answer_photo(BufferedInputFile(png, filename="credit-card.png"), caption=caption)
     else:
         await msg.answer(caption)
+    if not u["shop_desc"]:
+        await msg.answer("🏪 برای اینکه توی ویترین و پروفایلت دیده بشی، بنویس چی می‌فروشی:\n/mystore")
 
 
 # ---- ویترین ----
@@ -589,8 +636,8 @@ async def showcase(x):
     for n, r in enumerate(rows, page * SHOWCASE_PER_PAGE + 1):
         vip = bool(r["featured_until"] and r["featured_until"] > now)
         rate_txt = f"⭐ {r['rating']:.1f} ({r['votes']})" if r["votes"] else "⭐ بدون امتیاز"
-        lines.append(f"{n}. {'👑 ' if vip else ''}@{esc(r['username'])} — ✅ {r['sold']} | {rate_txt}")
-        buttons.append([(f"{'👑 ' if vip else ''}{n}. @{r['username']}", f"seller:{r['id']}")])
+        lines.append(f"{n}. {'👑 ' if vip else ''}<code>{r['public_code']}</code> — ✅ {r['sold']} | {rate_txt}\n    🏪 {esc(r['shop_desc'])}")
+        buttons.append([(f"{'👑 ' if vip else ''}{n}. {r['public_code']} · {r['shop_desc'][:18]}", f"seller:{r['id']}")])
     nav = []
     if page > 0:
         nav.append(("⬅️ قبلی", f"vit:{page - 1}"))
@@ -774,6 +821,26 @@ async def vip_no(c: CallbackQuery, bot: Bot):
     await c.message.answer(f"سفارش ویژه #{oid} رد شد.")
     await notify(bot, o["user_id"], f"❌ رسید سفارش ویژه #{oid} تأیید نشد. اگه اشتباهی شده، دوباره از /vip شروع کن.")
     await c.answer()
+
+
+@router.message(Command("mystore"))
+async def mystore(m: Message, command: CommandObject):
+    await upsert_user(m.from_user)
+    raw = (command.args or "").strip()
+    if not raw:
+        u = await get_user(m.from_user.id)
+        cur = esc(u["shop_desc"]) if u and u["shop_desc"] else "هنوز ثبت نشده"
+        return await m.answer(
+            f"🏪 <b>چی می‌فروشی؟</b>\nفعلی: {cur}\n\n"
+            "برای ثبت یا تغییر بنویس:\n<code>/mystore اکانت و آیتم بازی کالاف</code>\n\n"
+            "این متن توی پروفایل و ویترین دیده می‌شه تا خریدار بدونه با کی طرفه. "
+            "حداکثر ۸۰ حرف؛ یوزرنیم، لینک و شماره‌ی تماس نذار."
+        )
+    text, err = valid_shop_desc(raw)
+    if not text:
+        return await m.answer(err)
+    await execute("UPDATE users SET shop_desc=$2 WHERE id=$1", m.from_user.id, text)
+    await m.answer(f"✅ ثبت شد: {esc(text)}")
 
 
 @router.message(Command("cancel"))
@@ -1124,7 +1191,8 @@ HELP_ADMIN = (
     "/unban <code>id یا @username</code> — رفع مسدودی\n"
     "/banned — لیست مسدودها\n"
     "/setvip <code>id یا @username</code> <code>روز</code> — ویژه کردن دستی (۰ = برداشتن)\n"
-    "/export — خروجی CSV همین الان\n\n"
+    "/export — خروجی CSV همین الان\n"
+    "/wipedb — پاک‌کردن کامل دیتابیس (با تأیید دو مرحله‌ای)\n\n"
     f"خروجی خودکار هر روز ساعت {EXPORT_HOUR:02d}:00 به وقت ایران ارسال می‌شه."
 )
 
@@ -1454,6 +1522,39 @@ async def setvip_cmd(m: Message, command: CommandObject, bot: Bot):
     await notify(bot, u["id"], f"👑 جایگاه ویژه‌ات فعال شد! تا {fmt_ts(until)} بالای ویترین هستی.")
 
 
+_wipe_tokens: dict = {}  # admin_id -> (کد تأیید، زمان انقضا)
+
+
+@admin_router.message(Command("wipedb"))
+async def wipedb_cmd(m: Message, command: CommandObject, bot: Bot):
+    """پاک‌کردن کامل دیتابیس. دو مرحله‌ایه: اول کد تأیید می‌گیری، بعد با همون کد دوباره می‌فرستی."""
+    parts = (command.args or "").split()
+    held = await fetchval("SELECT COUNT(*) FROM deals WHERE status IN ('paying','funded','delivered','disputed')")
+    tok = _wipe_tokens.get(m.from_user.id)
+    if parts and tok and parts[0] == tok[0] and time.time() < tok[1] and (held == 0 or parts[1:] == ["force"]):
+        _wipe_tokens.pop(m.from_user.id, None)
+        await send_export(bot, [m.from_user.id])  # آخرین نسخه‌ی پشتیبان قبل از پاک‌شدن
+        await execute("TRUNCATE TABLE ratings, deals, vip_orders, users RESTART IDENTITY")
+        _member_cache.clear()
+        return await m.answer("🗑 دیتابیس کامل پاک شد. (خروجی CSV قبل از پاک‌شدن برات فرستاده شد.)")
+    users_n = await fetchval("SELECT COUNT(*) FROM users")
+    deals_n = await fetchval("SELECT COUNT(*) FROM deals")
+    code = str(secrets.randbelow(9000) + 1000)
+    _wipe_tokens[m.from_user.id] = (code, time.time() + 90)
+    cmd = f"/wipedb {code}" + (" force" if held else "")
+    warn = (
+        f"⚠️ <b>پاک‌کردن کامل دیتابیس</b>\n"
+        f"{users_n} کاربر و {deals_n} معامله (به‌همراه امتیازها و سفارش‌های ویژه) برای همیشه پاک می‌شن و برگشت نداره. "
+        "قبلش یه خروجی CSV برات فرستاده می‌شه.\n"
+    )
+    if held:
+        warn += (
+            f"\n🚨 <b>{held} معامله‌ی باز</b> (واریز، امانت، تحویل یا اختلاف) داریم که ممکنه پول مردم توشون باشه. "
+            "اگه پاک بشن، سابقه‌شون رو از دست می‌دی. اول تکلیفشون رو مشخص کن.\n"
+        )
+    await m.answer(warn + f"\nبرای تأیید، ظرف ۹۰ ثانیه دقیقاً این رو بفرست:\n<code>{cmd}</code>")
+
+
 @admin_router.message(Command("banned"))
 async def banned_list(m: Message):
     rows = await fetch("SELECT id, username, name FROM users WHERE banned=1 ORDER BY id LIMIT 100")
@@ -1689,6 +1790,7 @@ USER_COMMANDS = [
     ("card", "کارت اعتبار من"),
     ("sellers", "ویترین فروشنده‌ها"),
     ("vip", "ویژه شدن در ویترین"),
+    ("mystore", "ثبت اینکه چی می‌فروشی"),
     ("new", "ساخت معامله‌ی جدید (فروشنده)"),
     ("mydeals", "معامله‌های من"),
     ("cancel", "لغو مرحله‌ی جاری"),
@@ -1752,6 +1854,7 @@ async def main():
     if not BOT_TOKEN or not ADMIN_IDS or not DATABASE_URL:
         raise SystemExit("BOT_TOKEN و ADMIN_IDS و DATABASE_URL رو تنظیم کن (فایل .env.example رو ببین).")
     await init_db()
+    await backfill_codes()
     session = AiohttpSession(proxy=PROXY) if PROXY else None
     bot = Bot(BOT_TOKEN, session=session, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     try:
