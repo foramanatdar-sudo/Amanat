@@ -1,1 +1,998 @@
+"""
+Escrow (ضمانت معامله) Telegram bot - MVP
+aiogram 3.x + PostgreSQL (Neon) با asyncpg
 
+جریان: ساخت معامله -> قبول خریدار -> واریز و ارسال رسید -> تأیید ادمین ->
+تحویل توسط فروشنده -> تأیید/اختلاف توسط خریدار -> تسویه دستی توسط ادمین
+
+نکته: در این نسخه پول دست ادمین (خودت) می‌مونه و تأیید واریز / تسویه دستی انجام می‌شه.
+این برای شروع و مبلغ‌های کم عمداً انتخاب شده؛ ایمن‌تر از خودکارسازی ناقصه.
+"""
+import asyncio
+import csv
+import html
+import io
+import logging
+import os
+import time
+from datetime import datetime, timedelta
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from zoneinfo import ZoneInfo
+
+import asyncpg
+from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.enums import ParseMode
+from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton, Message
+from aiogram.utils.keyboard import InlineKeyboardBuilder
+
+# ----------------------------- تنظیمات -----------------------------
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
+DATABASE_URL = os.getenv("DATABASE_URL", "")  # connection string از داشبورد Neon
+PROXY = os.getenv("PROXY") or None            # مثلا socks5://127.0.0.1:1080 (روی Railway لازم نیست)
+FEE_PERCENT = float(os.getenv("FEE_PERCENT", "3"))
+MIN_AMOUNT = int(os.getenv("MIN_AMOUNT", "100000"))                 # تومان
+NEW_SELLER_LIMIT = int(os.getenv("NEW_SELLER_LIMIT", "1000000"))    # سقف فروشنده جدید
+NEW_SELLER_DEALS = int(os.getenv("NEW_SELLER_DEALS", "3"))          # بعد از چند معامله موفق سقف برداشته شه
+REVIEW_HOURS = int(os.getenv("REVIEW_HOURS", "72"))                 # مهلت بررسی خریدار
+PAY_INFO = os.getenv("PAY_INFO", "شماره کارت: 6037-XXXX-XXXX-XXXX\nبه نام: ...")
+
+EXPORT_HOUR = int(os.getenv("EXPORT_HOUR", "2"))   # ساعت ارسال خروجی روزانه (به وقت ایران)
+TZ = ZoneInfo("Asia/Tehran")
+
+logging.basicConfig(level=logging.INFO)
+router = Router()
+
+# ------------------------------ دیتابیس ------------------------------
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users(
+    id BIGINT PRIMARY KEY,
+    username TEXT,
+    name TEXT,
+    deals_done INTEGER NOT NULL DEFAULT 0,
+    rating_sum INTEGER NOT NULL DEFAULT 0,
+    rating_count INTEGER NOT NULL DEFAULT 0,
+    banned INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS deals(
+    id BIGSERIAL PRIMARY KEY,
+    seller_id BIGINT NOT NULL,
+    buyer_id BIGINT,
+    title TEXT NOT NULL,
+    amount BIGINT NOT NULL,
+    fee BIGINT NOT NULL,
+    payout_info TEXT,
+    status TEXT NOT NULL,
+    dispute_reason TEXT,
+    created_at BIGINT,
+    delivered_at BIGINT,
+    reminded INTEGER NOT NULL DEFAULT 0
+);
+ALTER TABLE deals ADD COLUMN IF NOT EXISTS completed_at BIGINT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS joined_at BIGINT;
+CREATE INDEX IF NOT EXISTS deals_seller_idx ON deals(seller_id);
+CREATE INDEX IF NOT EXISTS deals_buyer_idx ON deals(buyer_id);
+CREATE INDEX IF NOT EXISTS deals_status_idx ON deals(status);
+CREATE TABLE IF NOT EXISTS ratings(
+    deal_id BIGINT,
+    rater_id BIGINT,
+    target_id BIGINT,
+    score INTEGER,
+    PRIMARY KEY(deal_id, rater_id)
+);
+"""
+
+pool: asyncpg.Pool = None  # type: ignore[assignment]
+
+
+def clean_dsn(dsn: str) -> str:
+    """asyncpg پارامترهای sslmode و channel_binding رو نمی‌فهمه؛ حذفشون می‌کنیم و ssl رو جدا می‌دیم."""
+    p = urlsplit(dsn)
+    q = [(k, v) for k, v in parse_qsl(p.query) if k not in ("sslmode", "channel_binding")]
+    return urlunsplit(p._replace(query=urlencode(q)))
+
+
+async def fetch(sql: str, *args):
+    async with pool.acquire() as c:
+        return await c.fetch(sql, *args)
+
+
+async def fetchrow(sql: str, *args):
+    async with pool.acquire() as c:
+        return await c.fetchrow(sql, *args)
+
+
+async def fetchval(sql: str, *args):
+    async with pool.acquire() as c:
+        return await c.fetchval(sql, *args)
+
+
+async def execute(sql: str, *args) -> str:
+    async with pool.acquire() as c:
+        return await c.execute(sql, *args)
+
+
+# وضعیت‌ها: created, accepted, paying, funded, delivered, completed,
+#           disputed, refunded, split, cancelled
+STATUS_FA = {
+    "created": "ساخته‌شده (منتظر خریدار)",
+    "accepted": "منتظر واریز خریدار",
+    "paying": "در حال بررسی رسید واریز",
+    "funded": "پول امانت گرفته شد، منتظر تحویل",
+    "delivered": "تحویل شد، منتظر تأیید خریدار",
+    "completed": "تکمیل شد ✅",
+    "disputed": "در اختلاف ⚠️",
+    "refunded": "پول به خریدار برگشت",
+    "split": "تسویه نصف‌نصف",
+    "cancelled": "لغو شد",
+}
+
+
+async def set_status(deal_id: int, from_statuses, to: str, **extra) -> bool:
+    """تغییر وضعیت اتمیک؛ فقط اگه وضعیت فعلی درست باشه انجام می‌شه."""
+    if isinstance(from_statuses, str):
+        from_statuses = [from_statuses]
+    cols = ["status"] + list(extra)          # نام ستون‌ها ثابت و داخلی‌ان، نه ورودی کاربر
+    vals = [to] + list(extra.values())
+    sets = ", ".join(f"{c}=${i + 1}" for i, c in enumerate(cols))
+    n = len(vals)
+    res = await execute(
+        f"UPDATE deals SET {sets} WHERE id=${n + 1} AND status = ANY(${n + 2}::text[])",
+        *vals,
+        deal_id,
+        list(from_statuses),
+    )
+    return res == "UPDATE 1"
+
+
+async def get_deal(deal_id: int):
+    return await fetchrow("SELECT * FROM deals WHERE id=$1", deal_id)
+
+
+async def upsert_user(u) -> None:
+    await execute(
+        "INSERT INTO users(id, username, name, joined_at) VALUES($1,$2,$3,$4) "
+        "ON CONFLICT (id) DO UPDATE SET username=EXCLUDED.username, name=EXCLUDED.name, "
+        "joined_at=COALESCE(users.joined_at, EXCLUDED.joined_at)",
+        u.id,
+        u.username,
+        u.full_name,
+        int(time.time()),
+    )
+
+
+async def get_user(uid: int):
+    return await fetchrow("SELECT * FROM users WHERE id=$1", uid)
+
+
+async def is_banned(uid: int) -> bool:
+    u = await get_user(uid)
+    return bool(u and u["banned"])
+
+
+# ------------------------------ ابزارها ------------------------------
+_FA_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+
+def parse_amount(text: str):
+    t = text.translate(_FA_DIGITS).replace(",", "").replace("٬", "").strip()
+    if not t.isdigit() or len(t) > 12:
+        return None
+    return int(t)
+
+
+def esc(s) -> str:
+    return html.escape(str(s or ""))
+
+
+def money(n: int) -> str:
+    return f"{n:,} تومان"
+
+
+async def user_tag(uid: int) -> str:
+    u = await get_user(uid)
+    if not u:
+        return str(uid)
+    uname = f"@{u['username']}" if u["username"] else esc(u["name"])
+    if u["rating_count"]:
+        avg = u["rating_sum"] / u["rating_count"]
+        return f"{uname} (⭐ {avg:.1f} | {u['deals_done']} معامله موفق)"
+    return f"{uname} (فروشنده/خریدار جدید)"
+
+
+async def deal_text(d) -> str:
+    lines = [
+        f"🧾 <b>معامله #{d['id']}</b>",
+        f"📌 {esc(d['title'])}",
+        f"💰 مبلغ: {money(d['amount'])}",
+        f"🏷 کارمزد ضمانت: {money(d['fee'])}",
+        f"👤 فروشنده: {await user_tag(d['seller_id'])}",
+    ]
+    if d["buyer_id"]:
+        lines.append(f"🛒 خریدار: {await user_tag(d['buyer_id'])}")
+    lines.append(f"📍 وضعیت: {STATUS_FA.get(d['status'], d['status'])}")
+    return "\n".join(lines)
+
+
+def kb(*rows):
+    """rows: لیستی از لیست (متن, callback_data)"""
+    b = InlineKeyboardBuilder()
+    for row in rows:
+        b.row(*[InlineKeyboardButton(text=t, callback_data=c) for t, c in row])
+    return b.as_markup()
+
+
+async def notify(bot: Bot, uid: int, text: str, markup=None):
+    try:
+        await bot.send_message(uid, text, reply_markup=markup)
+    except Exception as e:  # کاربر بات رو بلاک کرده و ...
+        logging.warning("notify %s failed: %s", uid, e)
+
+
+async def notify_admins(bot: Bot, text: str, markup=None):
+    for aid in ADMIN_IDS:
+        await notify(bot, aid, text, markup)
+
+
+# ------------------------------ FSM ------------------------------
+class NewDeal(StatesGroup):
+    title = State()
+    amount = State()
+    payout = State()
+
+
+class Receipt(StatesGroup):
+    wait = State()
+
+
+class Dispute(StatesGroup):
+    reason = State()
+
+
+# ------------------------------ منو و شروع ------------------------------
+def main_menu():
+    return kb([("➕ معامله جدید (فروشنده)", "new")], [("📂 معامله‌های من", "mine")])
+
+
+@router.message(CommandStart())
+async def start(m: Message, command: CommandObject, state: FSMContext):
+    await state.clear()
+    await upsert_user(m.from_user)
+    if await is_banned(m.from_user.id):
+        return
+    arg = command.args or ""
+    if arg.startswith("deal_") and arg[5:].isdigit():
+        d = await get_deal(int(arg[5:]))
+        if not d:
+            return await m.answer("معامله پیدا نشد.")
+        if d["seller_id"] == m.from_user.id:
+            return await m.answer("این معامله‌ی خودته 🙂\n\n" + await deal_text(d))
+        if d["status"] != "created" and d["buyer_id"] != m.from_user.id:
+            return await m.answer("این معامله دیگه فعال نیست یا خریدار دارد.")
+        markup = None
+        if d["status"] == "created":
+            markup = kb([("✅ قبول می‌کنم", f"acc:{d['id']}")])
+        return await m.answer(
+            await deal_text(d)
+            + f"\n\n💳 مبلغ قابل پرداخت شما: <b>{money(d['amount'] + d['fee'])}</b>"
+            "\n\nپول تا تأیید شما پیش ما امانت می‌مونه و به فروشنده نمی‌رسه.",
+            reply_markup=markup,
+        )
+    await m.answer(
+        "سلام 👋\nاینجا معامله‌ی امن انجام می‌دی: پول پیش بات امانت می‌مونه تا خریدار تحویل رو تأیید کنه.",
+        reply_markup=main_menu(),
+    )
+
+
+@router.callback_query(F.data == "mine")
+@router.message(Command("mydeals"))
+async def my_deals(x):
+    uid = x.from_user.id
+    rows = await fetch(
+        "SELECT * FROM deals WHERE seller_id=$1 OR buyer_id=$1 ORDER BY id DESC LIMIT 10",
+        uid,
+    )
+    msg = x.message if isinstance(x, CallbackQuery) else x
+    if isinstance(x, CallbackQuery):
+        await x.answer()
+    if not rows:
+        return await msg.answer("هنوز معامله‌ای نداری.")
+    for d in rows:
+        await msg.answer(await deal_text(d), reply_markup=deal_actions(d, uid))
+
+
+def deal_actions(d, uid):
+    """دکمه‌های مناسب نقش کاربر و وضعیت معامله"""
+    i, st = d["id"], d["status"]
+    is_seller, is_buyer = uid == d["seller_id"], uid == d["buyer_id"]
+    if is_seller and st in ("created", "accepted"):
+        return kb([("❌ لغو معامله", f"cancel:{i}")])
+    if is_buyer and st == "accepted":
+        return kb([("💳 واریز کردم (ارسال رسید)", f"paid:{i}")])
+    if is_seller and st == "funded":
+        return kb([("📦 تحویل دادم", f"deliv:{i}")])
+    if is_buyer and st == "delivered":
+        return kb([("✅ تأیید می‌کنم", f"rel:{i}")], [("⚠️ مشکل دارم", f"dis:{i}")])
+    return None
+
+
+# ------------------------------ ساخت معامله ------------------------------
+@router.callback_query(F.data == "new")
+@router.message(Command("new"))
+async def new_deal(x, state: FSMContext):
+    msg = x.message if isinstance(x, CallbackQuery) else x
+    if isinstance(x, CallbackQuery):
+        await x.answer()
+    await upsert_user(x.from_user)
+    if await is_banned(x.from_user.id):
+        return
+    await state.set_state(NewDeal.title)
+    await msg.answer("📌 شرح معامله رو بنویس (مثلا: اکانت COD Mobile لول ۱۵۰، ۴ اسکین Legendary):")
+
+
+@router.message(NewDeal.title, F.text)
+async def nd_title(m: Message, state: FSMContext):
+    if len(m.text) < 5 or len(m.text) > 500:
+        return await m.answer("شرح باید بین ۵ تا ۵۰۰ کاراکتر باشه.")
+    await state.update_data(title=m.text.strip())
+    await state.set_state(NewDeal.amount)
+    await m.answer("💰 مبلغ معامله به تومان (فقط عدد):")
+
+
+@router.message(NewDeal.amount, F.text)
+async def nd_amount(m: Message, state: FSMContext):
+    amount = parse_amount(m.text)
+    if not amount or amount < MIN_AMOUNT:
+        return await m.answer(f"مبلغ معتبر وارد کن (حداقل {money(MIN_AMOUNT)}).")
+    u = await get_user(m.from_user.id)
+    if u["deals_done"] < NEW_SELLER_DEALS and amount > NEW_SELLER_LIMIT:
+        return await m.answer(
+            f"تا {NEW_SELLER_DEALS} معامله موفق، سقف هر معامله {money(NEW_SELLER_LIMIT)} است. "
+            "این برای امنیت خریدارهاست."
+        )
+    await state.update_data(amount=amount)
+    await state.set_state(NewDeal.payout)
+    await m.answer("🏦 شماره کارت (یا آدرس کیف پول) برای دریافت پول بعد از تکمیل معامله:")
+
+
+@router.message(NewDeal.payout, F.text)
+async def nd_payout(m: Message, state: FSMContext, bot: Bot):
+    data = await state.get_data()
+    await state.clear()
+    fee = round(data["amount"] * FEE_PERCENT / 100)
+    row = await fetchrow(
+        "INSERT INTO deals(seller_id,title,amount,fee,payout_info,status,created_at) "
+        "VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id",
+        m.from_user.id,
+        data["title"],
+        data["amount"],
+        fee,
+        m.text.strip(),
+        "created",
+        int(time.time()),
+    )
+    deal_id = row["id"]
+    me = await bot.get_me()
+    link = f"https://t.me/{me.username}?start=deal_{deal_id}"
+    await m.answer(
+        await deal_text(await get_deal(deal_id))
+        + f"\n\n🔗 این لینک رو برای خریدار بفرست:\n{link}",
+        reply_markup=kb([("❌ لغو معامله", f"cancel:{deal_id}")]),
+    )
+
+
+@router.callback_query(F.data.startswith("cancel:"))
+async def cancel(c: CallbackQuery, bot: Bot):
+    d = await get_deal(int(c.data.split(":")[1]))
+    if not d or c.from_user.id != d["seller_id"]:
+        return await c.answer("اجازه نداری.", show_alert=True)
+    if await set_status(d["id"], ["created", "accepted"], "cancelled"):
+        await c.message.answer(f"معامله #{d['id']} لغو شد.")
+        if d["buyer_id"]:
+            await notify(bot, d["buyer_id"], f"فروشنده معامله #{d['id']} رو لغو کرد.")
+    else:
+        await c.message.answer("در این مرحله لغو ممکن نیست؛ اگه مشکل داری به پشتیبانی پیام بده.")
+    await c.answer()
+
+
+# ------------------------------ قبول و واریز ------------------------------
+@router.callback_query(F.data.startswith("acc:"))
+async def accept(c: CallbackQuery, bot: Bot):
+    await upsert_user(c.from_user)
+    if await is_banned(c.from_user.id):
+        return await c.answer()
+    d = await get_deal(int(c.data.split(":")[1]))
+    if not d or d["seller_id"] == c.from_user.id:
+        return await c.answer("امکان‌پذیر نیست.", show_alert=True)
+    if await is_banned(d["seller_id"]):
+        return await c.answer("این معامله دیگه فعال نیست.", show_alert=True)
+    if not await set_status(d["id"], "created", "accepted", buyer_id=c.from_user.id):
+        return await c.answer("این معامله دیگه در دسترس نیست.", show_alert=True)
+    total = d["amount"] + d["fee"]
+    await c.message.answer(
+        f"✅ معامله #{d['id']} قبول شد.\n\n"
+        f"💳 مبلغ واریزی: <b>{money(total)}</b>\n{esc(PAY_INFO)}\n\n"
+        f"⚠️ در توضیحات واریز یا همراه رسید، کد معامله <b>#{d['id']}</b> رو بنویس.\n"
+        "بعد از واریز دکمه زیر رو بزن و عکس رسید رو بفرست.",
+        reply_markup=kb([("💳 واریز کردم (ارسال رسید)", f"paid:{d['id']}")]),
+    )
+    await notify(
+        bot,
+        d["seller_id"],
+        f"🛒 خریدار معامله #{d['id']} رو قبول کرد: {await user_tag(c.from_user.id)}\n"
+        "منتظر واریز او باش؛ هنوز چیزی تحویل نده.",
+    )
+    await c.answer()
+
+
+@router.callback_query(F.data.startswith("paid:"))
+async def paid(c: CallbackQuery, state: FSMContext):
+    d = await get_deal(int(c.data.split(":")[1]))
+    if not d or c.from_user.id != d["buyer_id"] or d["status"] not in ("accepted", "paying"):
+        return await c.answer("امکان‌پذیر نیست.", show_alert=True)
+    await state.set_state(Receipt.wait)
+    await state.update_data(deal_id=d["id"])
+    await c.message.answer("📸 عکس رسید واریز رو بفرست:")
+    await c.answer()
+
+
+@router.message(Receipt.wait, F.photo | F.document)
+async def got_receipt(m: Message, state: FSMContext, bot: Bot):
+    deal_id = (await state.get_data())["deal_id"]
+    await state.clear()
+    d = await get_deal(deal_id)
+    if not d or m.from_user.id != d["buyer_id"]:
+        return
+    if not await set_status(deal_id, ["accepted", "paying"], "paying"):
+        return await m.answer("وضعیت معامله اجازه نمی‌ده.")
+    await m.answer("رسید دریافت شد. بعد از تأیید ادمین به هر دو طرف خبر می‌دیم ⏳")
+    total = d["amount"] + d["fee"]
+    markup = kb([("✅ واریز تأیید شد", f"adm_ok:{deal_id}"), ("❌ رد رسید", f"adm_no:{deal_id}")])
+    text = f"رسید معامله #{deal_id}\nمبلغ مورد انتظار: <b>{money(total)}</b>\n\n{await deal_text(d)}"
+    for aid in ADMIN_IDS:
+        try:
+            await m.copy_to(aid)
+        except Exception as e:
+            logging.warning("copy to admin failed: %s", e)
+        await notify(bot, aid, text, markup)
+
+
+@router.message(Receipt.wait)
+async def receipt_wrong(m: Message):
+    await m.answer("لطفا فقط عکس رسید رو بفرست.")
+
+
+# ------------------------------ ادمین ------------------------------
+@router.callback_query(F.data.startswith("adm_ok:"))
+async def adm_ok(c: CallbackQuery, bot: Bot):
+    if c.from_user.id not in ADMIN_IDS:
+        return await c.answer("فقط ادمین.", show_alert=True)
+    i = int(c.data.split(":")[1])
+    d = await get_deal(i)
+    if not d or not await set_status(i, "paying", "funded"):
+        return await c.answer("وضعیت معامله عوض شده.", show_alert=True)
+    await c.message.answer(f"معامله #{i} → پول امانت گرفته شد ✅")
+    await notify(bot, d["buyer_id"], f"✅ واریز معامله #{i} تأیید شد. منتظر تحویل فروشنده باش.")
+    await notify(
+        bot,
+        d["seller_id"],
+        f"✅ پول معامله #{i} پیش ما امانته. حالا جنس رو به خریدار ({await user_tag(d['buyer_id'])}) "
+        "تحویل بده و بعدش دکمه رو بزن.",
+        kb([("📦 تحویل دادم", f"deliv:{i}")]),
+    )
+    await c.answer()
+
+
+@router.callback_query(F.data.startswith("adm_no:"))
+async def adm_no(c: CallbackQuery, bot: Bot):
+    if c.from_user.id not in ADMIN_IDS:
+        return await c.answer("فقط ادمین.", show_alert=True)
+    i = int(c.data.split(":")[1])
+    d = await get_deal(i)
+    if not d or not await set_status(i, "paying", "accepted"):
+        return await c.answer("وضعیت معامله عوض شده.", show_alert=True)
+    await c.message.answer(f"رسید معامله #{i} رد شد.")
+    await notify(
+        bot,
+        d["buyer_id"],
+        f"❌ رسید معامله #{i} تأیید نشد. دوباره واریز/رسید بفرست.",
+        kb([("💳 ارسال رسید", f"paid:{i}")]),
+    )
+    await c.answer()
+
+
+@router.message(Command("resolve"))
+async def resolve(m: Message, command: CommandObject, bot: Bot):
+    """/resolve <id> buyer|seller|split"""
+    if m.from_user.id not in ADMIN_IDS:
+        return
+    try:
+        i_s, who = (command.args or "").split()
+        i = int(i_s)
+    except ValueError:
+        return await m.answer("فرمت: /resolve 12 buyer|seller|split")
+    d = await get_deal(i)
+    if not d:
+        return await m.answer("پیدا نشد.")
+    mapping = {"buyer": "refunded", "seller": "completed", "split": "split"}
+    extra = {"completed_at": int(time.time())} if who == "seller" else {}
+    if who not in mapping or not await set_status(i, "disputed", mapping[who], **extra):
+        return await m.answer("وضعیت معامله disputed نیست یا گزینه اشتباهه.")
+    if who == "buyer":
+        await notify(bot, d["buyer_id"], f"⚖️ اختلاف معامله #{i} به نفع شما تمام شد. مبلغ {money(d['amount'] + d['fee'])} برمی‌گرده.")
+        await notify(bot, d["seller_id"], f"⚖️ اختلاف معامله #{i} به نفع خریدار تمام شد.")
+        await m.answer(f"باید {money(d['amount'] + d['fee'])} رو به خریدار برگردونی.")
+    elif who == "seller":
+        await execute("UPDATE users SET deals_done=deals_done+1 WHERE id=$1", d["seller_id"])
+        await notify(bot, d["seller_id"], f"⚖️ اختلاف معامله #{i} به نفع شما تمام شد. پول به‌زودی واریز می‌شه.")
+        await notify(bot, d["buyer_id"], f"⚖️ اختلاف معامله #{i} به نفع فروشنده تمام شد.")
+        await m.answer(f"باید {money(d['amount'])} رو به فروشنده بدی:\n{esc(d['payout_info'])}")
+    else:
+        half = d["amount"] // 2
+        await notify(bot, d["buyer_id"], f"⚖️ معامله #{i} نصف‌نصف تسویه شد.")
+        await notify(bot, d["seller_id"], f"⚖️ معامله #{i} نصف‌نصف تسویه شد.")
+        await m.answer(f"فروشنده: {money(half)} ({esc(d['payout_info'])})\nخریدار: {money(d['amount'] - half + d['fee'])}")
+
+
+@router.message(Command("deal"))
+async def admin_deal(m: Message, command: CommandObject):
+    if m.from_user.id not in ADMIN_IDS or not (command.args or "").isdigit():
+        return
+    d = await get_deal(int(command.args))
+    if not d:
+        return await m.answer("پیدا نشد.")
+    extra = f"\n\nدلیل اختلاف: {esc(d['dispute_reason'])}" if d["dispute_reason"] else ""
+    await m.answer(await deal_text(d) + extra)
+
+
+# ------------------------------ پنل مدیریت ------------------------------
+admin_router = Router()
+admin_router.message.filter(F.from_user.id.in_(ADMIN_IDS))  # برای غیرادمین کلا ساکت می‌مونه
+
+HELP_ADMIN = (
+    "🛠 <b>دستورات مدیریت</b>\n\n"
+    "/stats — آمار کلی\n"
+    "/queue — رسیدهای منتظر تأیید و اختلاف‌های باز\n"
+    "/deal <code>id</code> — جزئیات یک معامله\n"
+    "/resolve <code>id</code> buyer|seller|split — حل اختلاف\n"
+    "/user <code>id یا @username</code> — اطلاعات کاربر و معامله‌هاش\n"
+    "/ban <code>id یا @username</code> — مسدود کردن\n"
+    "/unban <code>id یا @username</code> — رفع مسدودی\n"
+    "/banned — لیست مسدودها\n"
+    "/export — خروجی CSV همین الان\n\n"
+    f"خروجی خودکار هر روز ساعت {EXPORT_HOUR:02d}:00 به وقت ایران ارسال می‌شه."
+)
+
+
+class BanMiddleware(BaseMiddleware):
+    """کاربر مسدود هیچ پیام یا دکمه‌ای رو نمی‌تونه استفاده کنه (ادمین‌ها مستثنی)."""
+
+    async def __call__(self, handler, event, data):
+        u = data.get("event_from_user")
+        if u and u.id not in ADMIN_IDS and await is_banned(u.id):
+            if isinstance(event, CallbackQuery):
+                await event.answer("دسترسی شما مسدود شده.", show_alert=True)
+            return None
+        return await handler(event, data)
+
+
+router.message.outer_middleware(BanMiddleware())
+router.callback_query.outer_middleware(BanMiddleware())
+
+
+def fmt_ts(ts) -> str:
+    if not ts:
+        return "-"
+    return datetime.fromtimestamp(ts, TZ).strftime("%Y-%m-%d %H:%M")
+
+
+def day_start_ts(days_back: int = 0) -> int:
+    """شروع روز (۰۰:۰۰ به وقت ایران)، days_back روز قبل."""
+    d = datetime.now(TZ).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=days_back)
+    return int(d.timestamp())
+
+
+async def find_user(arg: str):
+    a = (arg or "").strip().lstrip("@")
+    if not a:
+        return None
+    if a.isdigit():
+        return await get_user(int(a))
+    return await fetchrow("SELECT * FROM users WHERE lower(username)=lower($1)", a)
+
+
+@admin_router.message(Command("admin", "help"))
+async def admin_help(m: Message):
+    await m.answer(HELP_ADMIN)
+
+
+async def completed_summary(ts=None) -> str:
+    if ts is None:
+        r = await fetchrow(
+            "SELECT COUNT(*) AS c, COALESCE(SUM(amount),0)::bigint AS v, COALESCE(SUM(fee),0)::bigint AS f "
+            "FROM deals WHERE status='completed'"
+        )
+    else:
+        r = await fetchrow(
+            "SELECT COUNT(*) AS c, COALESCE(SUM(amount),0)::bigint AS v, COALESCE(SUM(fee),0)::bigint AS f "
+            "FROM deals WHERE status='completed' AND completed_at>=$1",
+            ts,
+        )
+    return f"{r['c']} معامله | حجم {money(r['v'])} | کارمزد {money(r['f'])}"
+
+
+@admin_router.message(Command("stats"))
+async def stats(m: Message):
+    t0, t7, t30 = day_start_ts(0), day_start_ts(6), day_start_ts(29)
+    users_total = await fetchval("SELECT COUNT(*) FROM users")
+    banned = await fetchval("SELECT COUNT(*) FROM users WHERE banned=1")
+    new_u1 = await fetchval("SELECT COUNT(*) FROM users WHERE joined_at>=$1", t0)
+    new_u7 = await fetchval("SELECT COUNT(*) FROM users WHERE joined_at>=$1", t7)
+    new_d1 = await fetchval("SELECT COUNT(*) FROM deals WHERE created_at>=$1", t0)
+    new_d7 = await fetchval("SELECT COUNT(*) FROM deals WHERE created_at>=$1", t7)
+    rows = await fetch(
+        "SELECT status, COUNT(*) AS c, COALESCE(SUM(amount+fee),0)::bigint AS total FROM deals GROUP BY status"
+    )
+    by = {r["status"]: r for r in rows}
+
+    def cnt(s: str) -> int:
+        return by[s]["c"] if s in by else 0
+
+    held = sum(by[s]["total"] for s in ("funded", "delivered", "disputed") if s in by)
+    status_lines = "\n".join(f"• {STATUS_FA[s]}: {by[s]['c']}" for s in STATUS_FA if s in by) or "—"
+    await m.answer(
+        "📊 <b>آمار</b> (روز از ۰۰:۰۰ به وقت ایران)\n\n"
+        f"👥 کاربران: {users_total} (امروز +{new_u1} | ۷ روز اخیر +{new_u7}) | مسدود: {banned}\n"
+        f"🧾 معامله‌ی جدید: امروز {new_d1} | ۷ روز اخیر {new_d7}\n\n"
+        f"🔒 پول در امانت (الان): <b>{money(held)}</b>\n"
+        f"⏳ رسید منتظر تأیید: {cnt('paying')}\n"
+        f"📦 تحویل‌شده، منتظر تأیید خریدار: {cnt('delivered')}\n"
+        f"⚠️ اختلاف باز: {cnt('disputed')}\n\n"
+        "✅ <b>تکمیل‌شده</b>\n"
+        f"امروز: {await completed_summary(t0)}\n"
+        f"۷ روز اخیر: {await completed_summary(t7)}\n"
+        f"۳۰ روز اخیر: {await completed_summary(t30)}\n"
+        f"کل: {await completed_summary()}\n\n"
+        f"<b>وضعیت معامله‌ها</b>\n{status_lines}"
+    )
+
+
+@admin_router.message(Command("queue"))
+async def queue(m: Message):
+    rows = await fetch("SELECT * FROM deals WHERE status IN ('paying','disputed') ORDER BY id LIMIT 20")
+    if not rows:
+        return await m.answer("صف خالیه ✅")
+    for d in rows:
+        if d["status"] == "paying":
+            markup = kb([("✅ واریز تأیید شد", f"adm_ok:{d['id']}"), ("❌ رد رسید", f"adm_no:{d['id']}")])
+            text = f"{await deal_text(d)}\n💳 مبلغ مورد انتظار: <b>{money(d['amount'] + d['fee'])}</b>"
+        else:
+            markup = None
+            text = (
+                f"{await deal_text(d)}\n\nدلیل اختلاف: {esc(d['dispute_reason'])}\n"
+                f"/resolve {d['id']} buyer|seller|split"
+            )
+        await m.answer(text, reply_markup=markup)
+
+
+@admin_router.message(Command("user"))
+async def user_info(m: Message, command: CommandObject):
+    u = await find_user(command.args)
+    if not u:
+        return await m.answer("کاربر پیدا نشد. (باید حداقل یک بار بات رو استارت کرده باشه)\nفرمت: /user id یا @username")
+    deals = await fetch(
+        "SELECT * FROM deals WHERE seller_id=$1 OR buyer_id=$1 ORDER BY id DESC LIMIT 10", u["id"]
+    )
+    rating = (
+        f"{u['rating_sum'] / u['rating_count']:.1f} از {u['rating_count']} رأی" if u["rating_count"] else "بدون امتیاز"
+    )
+    uname = f"@{esc(u['username'])}" if u["username"] else "—"
+    lines = [
+        "👤 <b>کاربر</b>",
+        f"نام: <a href=\"tg://user?id={u['id']}\">{esc(u['name'])}</a>",
+        f"یوزرنیم: {uname}",
+        f"آیدی: <code>{u['id']}</code>",
+        f"عضویت: {fmt_ts(u['joined_at'])}",
+        f"معامله موفق: {u['deals_done']} | امتیاز: {rating}",
+        f"وضعیت: {'🚫 مسدود' if u['banned'] else 'عادی'}",
+    ]
+    if deals:
+        lines.append("\n<b>آخرین معامله‌ها</b>")
+        for d in deals:
+            role = "فروشنده" if d["seller_id"] == u["id"] else "خریدار"
+            lines.append(f"#{d['id']} | {role} | {money(d['amount'])} | {STATUS_FA.get(d['status'], d['status'])}")
+    await m.answer("\n".join(lines))
+
+
+OPEN_STATUSES = ("created", "accepted", "paying", "funded", "delivered", "disputed")
+
+
+@admin_router.message(Command("ban"))
+async def ban_cmd(m: Message, command: CommandObject):
+    arg = (command.args or "").strip().lstrip("@")
+    if not arg:
+        return await m.answer("فرمت: /ban id یا @username")
+    u = await find_user(arg)
+    if u:
+        uid = u["id"]
+    elif arg.isdigit():
+        uid = int(arg)
+    else:
+        return await m.answer("کاربر پیدا نشد.")
+    if uid in ADMIN_IDS:
+        return await m.answer("نمی‌شه ادمین رو بن کرد.")
+    await execute(
+        "INSERT INTO users(id, banned, joined_at) VALUES($1,1,$2) ON CONFLICT (id) DO UPDATE SET banned=1",
+        uid,
+        int(time.time()),
+    )
+    active = await fetch(
+        "SELECT id, status FROM deals WHERE (seller_id=$1 OR buyer_id=$1) AND status = ANY($2::text[]) ORDER BY id",
+        uid,
+        list(OPEN_STATUSES),
+    )
+    text = f"🚫 کاربر <code>{uid}</code> مسدود شد."
+    if active:
+        items = "، ".join(f"#{d['id']} ({d['status']})" for d in active)
+        text += (
+            f"\n\n⚠️ این کاربر معامله‌ی باز داره: {items}\n"
+            "مسدودها دیگه هیچ دکمه‌ای رو نمی‌تونن بزنن؛ تکلیف این معامله‌ها (به‌خصوص اگه پول در امانته) "
+            "رو باید خودت دستی مشخص کنی."
+        )
+    await m.answer(text)
+
+
+@admin_router.message(Command("unban"))
+async def unban_cmd(m: Message, command: CommandObject):
+    u = await find_user(command.args)
+    if not u:
+        return await m.answer("کاربر پیدا نشد.\nفرمت: /unban id یا @username")
+    await execute("UPDATE users SET banned=0 WHERE id=$1", u["id"])
+    await m.answer(f"✅ مسدودی کاربر <code>{u['id']}</code> برداشته شد.")
+
+
+@admin_router.message(Command("banned"))
+async def banned_list(m: Message):
+    rows = await fetch("SELECT id, username, name FROM users WHERE banned=1 ORDER BY id LIMIT 100")
+    if not rows:
+        return await m.answer("کسی مسدود نیست.")
+    await m.answer(
+        "🚫 <b>مسدودها</b>\n"
+        + "\n".join(f"<code>{r['id']}</code> | {('@' + esc(r['username'])) if r['username'] else esc(r['name'])}" for r in rows)
+    )
+
+
+# ---- خروجی CSV ----
+DEAL_COLS = [
+    "id", "seller_id", "buyer_id", "title", "amount", "fee", "payout_info", "status",
+    "dispute_reason", "created_at", "delivered_at", "completed_at", "reminded",
+]
+USER_COLS = ["id", "username", "name", "deals_done", "rating_sum", "rating_count", "banned", "joined_at"]
+RATING_COLS = ["deal_id", "rater_id", "target_id", "score"]
+TS_COLS = {"created_at", "delivered_at", "completed_at", "joined_at"}
+
+
+def csv_cell(col: str, v):
+    if v is None:
+        return ""
+    if col in TS_COLS:
+        return fmt_ts(v)
+    if isinstance(v, str) and v[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + v  # جلوگیری از اجرای فرمول وقتی فایل توی Excel باز می‌شه
+    return v
+
+
+def to_csv(rows, cols) -> bytes:
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(cols)
+    for r in rows:
+        w.writerow([csv_cell(c, r[c]) for c in cols])
+    return buf.getvalue().encode("utf-8-sig")  # BOM تا Excel فارسی رو درست نشون بده
+
+
+async def send_export(bot: Bot, chat_ids=None):
+    stamp = datetime.now(TZ).strftime("%Y-%m-%d_%H%M")
+    deals = await fetch("SELECT * FROM deals ORDER BY id")
+    users = await fetch("SELECT * FROM users ORDER BY id")
+    ratings = await fetch("SELECT * FROM ratings ORDER BY deal_id, rater_id")
+    files = [
+        (f"deals_{stamp}.csv", to_csv(deals, DEAL_COLS)),
+        (f"users_{stamp}.csv", to_csv(users, USER_COLS)),
+        (f"ratings_{stamp}.csv", to_csv(ratings, RATING_COLS)),
+    ]
+    caption = f"📦 خروجی {stamp} (وقت ایران)\n{len(deals)} معامله | {len(users)} کاربر | {len(ratings)} امتیاز"
+    for aid in chat_ids or ADMIN_IDS:
+        for n, (name, data) in enumerate(files):
+            try:
+                await bot.send_document(
+                    aid, BufferedInputFile(data, filename=name), caption=caption if n == 0 else None
+                )
+            except Exception as e:
+                logging.warning("export to %s failed: %s", aid, e)
+
+
+@admin_router.message(Command("export"))
+async def export_now(m: Message, bot: Bot):
+    await send_export(bot, [m.from_user.id])
+
+
+async def export_loop(bot: Bot):
+    """هر روز ساعت EXPORT_HOUR به وقت ایران خروجی رو برای ادمین‌ها می‌فرسته."""
+    while True:
+        now = datetime.now(TZ)
+        nxt = now.replace(hour=EXPORT_HOUR, minute=0, second=0, microsecond=0)
+        if nxt <= now:
+            nxt += timedelta(days=1)
+        await asyncio.sleep((nxt - now).total_seconds())
+        try:
+            await send_export(bot)
+        except Exception as e:
+            logging.exception("daily export failed: %s", e)
+        await asyncio.sleep(60)  # جلوگیری از ارسال دوباره‌ی همون دقیقه
+
+
+# ------------------------------ تحویل / تأیید / اختلاف ------------------------------
+@router.callback_query(F.data.startswith("deliv:"))
+async def deliver(c: CallbackQuery, bot: Bot):
+    i = int(c.data.split(":")[1])
+    d = await get_deal(i)
+    if not d or c.from_user.id != d["seller_id"]:
+        return await c.answer("اجازه نداری.", show_alert=True)
+    if not await set_status(i, "funded", "delivered", delivered_at=int(time.time())):
+        return await c.answer("وضعیت معامله اجازه نمی‌ده.", show_alert=True)
+    await c.message.answer("ثبت شد ✅ منتظر تأیید خریدار باش.")
+    await notify(
+        bot,
+        d["buyer_id"],
+        f"📦 فروشنده معامله #{i} اعلام کرد تحویل داده.\n"
+        f"تا {REVIEW_HOURS} ساعت وقت داری بررسی کنی.\n"
+        "اگه اکانت/کالا ساخته شده، قبل از تأیید ایمیل و پسورد رو عوض کن و لینک‌ها رو جدا کن.",
+        kb([("✅ تأیید می‌کنم", f"rel:{i}")], [("⚠️ مشکل دارم", f"dis:{i}")]),
+    )
+    await c.answer()
+
+
+@router.callback_query(F.data.startswith("rel:"))
+async def release(c: CallbackQuery, bot: Bot):
+    i = int(c.data.split(":")[1])
+    d = await get_deal(i)
+    if not d or c.from_user.id != d["buyer_id"]:
+        return await c.answer("اجازه نداری.", show_alert=True)
+    if not await set_status(i, "delivered", "completed", completed_at=int(time.time())):
+        return await c.answer("وضعیت معامله اجازه نمی‌ده.", show_alert=True)
+    await execute("UPDATE users SET deals_done=deals_done+1 WHERE id IN ($1,$2)", d["seller_id"], d["buyer_id"])
+
+    def rate_kb():
+        return kb([(f"{n}⭐", f"rate:{i}:{n}") for n in range(1, 6)])
+
+    await c.message.answer("معامله تکمیل شد ✅ به طرف مقابل امتیاز بده:", reply_markup=rate_kb())
+    await notify(bot, d["seller_id"], f"🎉 خریدار معامله #{i} رو تأیید کرد. پول به‌زودی واریز می‌شه.\nبه خریدار امتیاز بده:", rate_kb())
+    await notify_admins(
+        bot,
+        f"💸 <b>تسویه لازم:</b> معامله #{i}\nمبلغ به فروشنده: <b>{money(d['amount'])}</b>\n"
+        f"مقصد: {esc(d['payout_info'])}\nکارمزد شما: {money(d['fee'])}",
+    )
+    await c.answer()
+
+
+@router.callback_query(F.data.startswith("dis:"))
+async def dispute_start(c: CallbackQuery, state: FSMContext):
+    i = int(c.data.split(":")[1])
+    d = await get_deal(i)
+    if not d or c.from_user.id != d["buyer_id"] or d["status"] != "delivered":
+        return await c.answer("امکان‌پذیر نیست.", show_alert=True)
+    await state.set_state(Dispute.reason)
+    await state.update_data(deal_id=i)
+    await c.message.answer("مشکل رو دقیق بنویس (می‌تونی بعدش مدارک رو به پشتیبانی بدی):")
+    await c.answer()
+
+
+@router.message(Dispute.reason, F.text)
+async def dispute_reason(m: Message, state: FSMContext, bot: Bot):
+    i = (await state.get_data())["deal_id"]
+    await state.clear()
+    d = await get_deal(i)
+    if not d or not await set_status(i, "delivered", "disputed", dispute_reason=m.text[:1000]):
+        return await m.answer("وضعیت معامله اجازه نمی‌ده.")
+    await m.answer("اختلاف ثبت شد. پول قفل می‌مونه تا بررسی بشه ⚖️")
+    await notify(bot, d["seller_id"], f"⚠️ خریدار برای معامله #{i} اختلاف ثبت کرد:\n{esc(m.text[:1000])}\nتوضیحاتت رو برای پشتیبانی بفرست.")
+    await notify_admins(bot, f"⚠️ اختلاف جدید #{i}\n{await deal_text(d)}\n\nدلیل: {esc(m.text[:1000])}\n\n/resolve {i} buyer|seller|split")
+
+
+@router.callback_query(F.data.startswith("rate:"))
+async def rate(c: CallbackQuery):
+    _, i_s, n_s = c.data.split(":")
+    i, n = int(i_s), int(n_s)
+    d = await get_deal(i)
+    if not d or d["status"] != "completed" or c.from_user.id not in (d["seller_id"], d["buyer_id"]) or not 1 <= n <= 5:
+        return await c.answer("امکان‌پذیر نیست.", show_alert=True)
+    target = d["buyer_id"] if c.from_user.id == d["seller_id"] else d["seller_id"]
+    res = await execute(
+        "INSERT INTO ratings(deal_id, rater_id, target_id, score) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",
+        i,
+        c.from_user.id,
+        target,
+        n,
+    )
+    if res.endswith(" 1"):
+        await execute("UPDATE users SET rating_sum=rating_sum+$1, rating_count=rating_count+1 WHERE id=$2", n, target)
+        await c.message.answer("ممنون از امتیازت 🙏")
+        await c.answer()
+    else:
+        await c.answer("قبلا امتیاز دادی.", show_alert=True)
+
+
+# ------------------------------ یادآور مهلت بررسی ------------------------------
+async def reminder_loop(bot: Bot):
+    """اگه خریدار بعد از مهلت جوابی نداد، به ادمین خبر بده (تصمیم دست ادمینه)."""
+    while True:
+        try:
+            limit = int(time.time()) - REVIEW_HOURS * 3600
+            rows = await fetch(
+                "SELECT * FROM deals WHERE status='delivered' AND reminded=0 AND delivered_at<$1",
+                limit,
+            )
+            for d in rows:
+                await execute("UPDATE deals SET reminded=1 WHERE id=$1", d["id"])
+                await notify_admins(bot, f"⏰ مهلت بررسی معامله #{d['id']} تموم شده و خریدار جواب نداده.\n{await deal_text(d)}")
+                await notify(bot, d["buyer_id"], f"⏰ مهلت بررسی معامله #{d['id']} تموم شده؛ لطفا تأیید یا اختلاف ثبت کن.")
+        except Exception as e:
+            logging.exception("reminder error: %s", e)
+        await asyncio.sleep(1800)
+
+
+# ------------------------------ اجرا ------------------------------
+async def init_db():
+    global pool
+    last_err = None
+    for attempt in range(1, 6):  # Neon بعد از بیکاری ممکنه چند ثانیه طول بکشه تا بیدار شه
+        try:
+            pool = await asyncpg.create_pool(
+                clean_dsn(DATABASE_URL),
+                ssl="require",
+                min_size=1,
+                max_size=5,
+                max_inactive_connection_lifetime=30,  # قبل از اینکه Neon کانکشن بیکار رو ببنده، خودمون می‌بندیم
+                command_timeout=30,
+                statement_cache_size=0,               # سازگار با pooler (pgbouncer) نیون
+            )
+            await execute(SCHEMA)
+            return
+        except Exception as e:
+            last_err = e
+            logging.warning("DB connect attempt %s failed: %s", attempt, e)
+            await asyncio.sleep(2 * attempt)
+    raise SystemExit(f"اتصال به دیتابیس ممکن نشد: {last_err}")
+
+
+async def main():
+    if not BOT_TOKEN or not ADMIN_IDS or not DATABASE_URL:
+        raise SystemExit("BOT_TOKEN و ADMIN_IDS و DATABASE_URL رو تنظیم کن (فایل .env.example رو ببین).")
+    await init_db()
+    session = AiohttpSession(proxy=PROXY) if PROXY else None
+    bot = Bot(BOT_TOKEN, session=session, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    dp = Dispatcher(storage=MemoryStorage())
+    dp.include_router(admin_router)  # قبل از router تا دستورهای ادمین همیشه اولویت داشته باشن
+    dp.include_router(router)
+    tasks = [
+        asyncio.create_task(reminder_loop(bot)),
+        asyncio.create_task(export_loop(bot)),
+    ]
+    try:
+        await bot.delete_webhook(drop_pending_updates=True)
+        await dp.start_polling(bot)
+    finally:
+        for t in tasks:
+            t.cancel()
+        await pool.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
