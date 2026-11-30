@@ -54,6 +54,8 @@ PAY_INFO = os.getenv("PAY_INFO", "شماره کارت: 6037-XXXX-XXXX-XXXX\nبه
 
 EXPORT_HOUR = int(os.getenv("EXPORT_HOUR", "2"))   # ساعت ارسال خروجی روزانه (به وقت ایران)
 TZ = ZoneInfo("Asia/Tehran")
+CHANNEL = os.getenv("REQUIRED_CHANNEL", "@amanatdarr")  # کانال عضویت اجباری؛ خالی = غیرفعال
+CHANNEL_URL = f"https://t.me/{CHANNEL.lstrip('@')}"
 
 logging.basicConfig(level=logging.INFO)
 router = Router()
@@ -82,6 +84,10 @@ CREATE TABLE IF NOT EXISTS deals(
     created_at BIGINT,
     delivered_at BIGINT,
     reminded INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS meta(
+    key TEXT PRIMARY KEY,
+    value TEXT
 );
 ALTER TABLE deals ADD COLUMN IF NOT EXISTS completed_at BIGINT;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS joined_at BIGINT;
@@ -618,6 +624,118 @@ router.message.outer_middleware(BanMiddleware())
 router.callback_query.outer_middleware(BanMiddleware())
 
 
+# ---- عضویت اجباری کانال ----
+_member_cache: dict = {}  # uid -> زمان انقضای تأیید عضویت (کش ۱۰ دقیقه‌ای تا برای هر پیام از تلگرام نپرسیم)
+
+
+async def is_member(bot: Bot, uid: int) -> bool:
+    if not CHANNEL:
+        return True
+    now = time.time()
+    if _member_cache.get(uid, 0) > now:
+        return True
+    try:
+        cm = await bot.get_chat_member(CHANNEL, uid)
+    except Exception as e:
+        # اگه بات ادمین کانال نباشه یا آیدی کانال غلط باشه، به‌جای بستن کل بات اجازه می‌دیم و خطا رو لاگ می‌کنیم
+        logging.error("join check failed (is the bot an admin of %s?): %s", CHANNEL, e)
+        return True
+    ok = cm.status in ("member", "administrator", "creator") or (
+        cm.status == "restricted" and getattr(cm, "is_member", False)
+    )
+    if ok:
+        _member_cache[uid] = now + 600
+    return ok
+
+
+def join_kb(arg: str = ""):
+    b = InlineKeyboardBuilder()
+    b.row(InlineKeyboardButton(text="📢 عضویت در کانال", url=CHANNEL_URL))
+    b.row(InlineKeyboardButton(text="✅ عضو شدم", callback_data=f"chkjoin:{arg}" if arg else "chkjoin"))
+    return b.as_markup()
+
+
+class JoinMiddleware(BaseMiddleware):
+    """تا کاربر عضو کانال نشده فقط پیام عضویت می‌بینه (ادمین‌ها مستثنی)."""
+
+    async def __call__(self, handler, event, data):
+        u = data.get("event_from_user")
+        if not CHANNEL or not u or u.id in ADMIN_IDS:
+            return await handler(event, data)
+        if isinstance(event, CallbackQuery) and (event.data or "").startswith("chkjoin"):
+            return await handler(event, data)
+        if isinstance(event, Message) and event.chat.type != "private":
+            return await handler(event, data)
+        bot = data["bot"]
+        if await is_member(bot, u.id):
+            return await handler(event, data)
+        text = "📢 برای استفاده از بات اول عضو کانال ما شو، بعد دکمه‌ی «عضو شدم» رو بزن."
+        if isinstance(event, CallbackQuery):
+            await event.answer()
+            await bot.send_message(u.id, text, reply_markup=join_kb())
+        else:
+            arg = ""
+            parts = (event.text or "").split(maxsplit=1)
+            if len(parts) == 2 and parts[0].startswith("/start") and parts[1].startswith("deal_") and parts[1][5:].isdigit():
+                arg = parts[1]  # لینک معامله حفظ می‌شه تا بعد از عضویت ادامه پیدا کنه
+            await event.answer(text, reply_markup=join_kb(arg))
+        return None
+
+
+router.message.outer_middleware(JoinMiddleware())
+router.callback_query.outer_middleware(JoinMiddleware())
+
+
+@router.callback_query(F.data.startswith("chkjoin"))
+async def check_join(c: CallbackQuery, bot: Bot):
+    if not await is_member(bot, c.from_user.id):
+        return await c.answer("هنوز عضو کانال نشدی ❗️ اول عضو شو، بعد دوباره بزن.", show_alert=True)
+    await c.answer("✅ عضویتت تأیید شد")
+    arg = c.data.partition(":")[2]
+    if arg.startswith("deal_") and arg[5:].isdigit():
+        me = await bot.get_me()
+        b = InlineKeyboardBuilder()
+        b.row(InlineKeyboardButton(text="➡️ ادامه‌ی معامله", url=f"https://t.me/{me.username}?start={arg}"))
+        await bot.send_message(
+            c.from_user.id, "✅ عضویتت تأیید شد. برای ادامه‌ی معامله دکمه‌ی زیر رو بزن:", reply_markup=b.as_markup()
+        )
+    else:
+        await bot.send_message(c.from_user.id, "✅ عضویتت تأیید شد.", reply_markup=main_menu())
+
+
+async def check_channel(bot: Bot):
+    """موقع استارت چک می‌کنه بات ادمین کانال هست؛ وگرنه به ادمین‌ها هشدار می‌ده."""
+    if not CHANNEL:
+        return
+    try:
+        me = await bot.get_me()
+        cm = await bot.get_chat_member(CHANNEL, me.id)
+        if cm.status not in ("administrator", "creator"):
+            raise RuntimeError(f"وضعیت بات در کانال: {cm.status}")
+    except Exception as e:
+        logging.error("channel check failed: %s", e)
+        await notify_admins(
+            bot,
+            f"⚠️ عضویت اجباری درست کار نمی‌کنه: بات باید <b>ادمین</b> کانال {esc(CHANNEL)} باشه.\n{esc(e)}",
+        )
+
+
+async def announce_deploy(bot: Bot):
+    """بعد از هر دیپلوی جدید به ادمین‌ها خبر می‌ده (ری‌استارت معمولی همون دیپلوی پیام نمی‌ده)."""
+    ver = os.getenv("RAILWAY_DEPLOYMENT_ID") or os.getenv("RAILWAY_GIT_COMMIT_SHA") or ""
+    if ver:
+        last = await fetchval("SELECT value FROM meta WHERE key='deploy_id'")
+        if last == ver:
+            return
+        await execute(
+            "INSERT INTO meta(key, value) VALUES('deploy_id', $1) "
+            "ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value",
+            ver,
+        )
+    sha = os.getenv("RAILWAY_GIT_COMMIT_SHA", "")[:7]
+    await notify_admins(bot, "✅ آپدیت انجام شد." + (f"\nنسخه: <code>{sha}</code>" if sha else ""))
+
+
 def fmt_ts(ts) -> str:
     if not ts:
         return "-"
@@ -1084,6 +1202,11 @@ async def main():
         await set_menus(bot)
     except Exception as e:
         logging.warning("set menus failed: %s", e)
+    await check_channel(bot)
+    try:
+        await announce_deploy(bot)
+    except Exception as e:
+        logging.warning("deploy announce failed: %s", e)
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(admin_router)  # قبل از router تا دستورهای ادمین همیشه اولویت داشته باشن
     dp.include_router(router)
