@@ -1010,16 +1010,8 @@ async def adm_no(c: CallbackQuery, bot: Bot):
     await c.answer()
 
 
-@router.message(Command("resolve"))
-async def resolve(m: Message, command: CommandObject, bot: Bot):
-    """/resolve <id> buyer|seller|split"""
-    if m.from_user.id not in ADMIN_IDS:
-        return
-    try:
-        i_s, who = (command.args or "").split()
-        i = int(i_s)
-    except ValueError:
-        return await m.answer("فرمت: /resolve 12 buyer|seller|split")
+async def apply_resolution(m: Message, bot: Bot, i: int, who: str):
+    """اعمال تصمیم اختلاف (buyer | seller | split). m پیامیه که جواب ادمین بهش داده می‌شه."""
     d = await get_deal(i)
     if not d:
         return await m.answer("پیدا نشد.")
@@ -1041,6 +1033,67 @@ async def resolve(m: Message, command: CommandObject, bot: Bot):
         await notify(bot, d["buyer_id"], f"⚖️ معامله #{i} نصف‌نصف تسویه شد.")
         await notify(bot, d["seller_id"], f"⚖️ معامله #{i} نصف‌نصف تسویه شد.")
         await m.answer(f"فروشنده: {money(half)} ({esc(d['payout_info'])})\nخریدار: {money(d['amount'] - half + d['fee'])}")
+
+
+WHO_FA = {"buyer": "به نفع خریدار", "seller": "به نفع فروشنده", "split": "نصف‌نصف"}
+
+
+@router.message(Command("resolve"))
+async def resolve(m: Message, command: CommandObject, bot: Bot):
+    """/resolve → لیست اختلاف‌های باز با دکمه | /resolve <id> buyer|seller|split → مستقیم"""
+    if m.from_user.id not in ADMIN_IDS:
+        return
+    args = (command.args or "").split()
+    if len(args) == 2 and args[0].isdigit():
+        return await apply_resolution(m, bot, int(args[0]), args[1])
+    rows = await fetch("SELECT * FROM deals WHERE status='disputed' ORDER BY id LIMIT 20")
+    if not rows:
+        return await m.answer("اختلاف بازی نداریم ✅")
+    for d in rows:
+        i = d["id"]
+        await m.answer(
+            f"{await deal_text(d)}\n\nدلیل اختلاف: {esc(d['dispute_reason'])}",
+            reply_markup=kb(
+                [("🛒 به نفع خریدار", f"res:{i}:buyer"), ("👤 به نفع فروشنده", f"res:{i}:seller")],
+                [("⚖️ نصف‌نصف", f"res:{i}:split")],
+            ),
+        )
+
+
+@router.callback_query(F.data.startswith("res:"))
+async def resolve_ask(c: CallbackQuery):
+    if c.from_user.id not in ADMIN_IDS:
+        return await c.answer("فقط ادمین.", show_alert=True)
+    try:
+        _, i, who = c.data.split(":")
+        int(i)
+    except ValueError:
+        return await c.answer()
+    if who not in WHO_FA:
+        return await c.answer()
+    await c.answer()
+    await c.message.answer(
+        f"مطمئنی معامله #{i} رو «{WHO_FA[who]}» ببندی؟ این کار برگشت‌پذیر نیست.",
+        reply_markup=kb([("✅ بله، اعمال کن", f"resy:{i}:{who}"), ("❌ انصراف", "resn")]),
+    )
+
+
+@router.callback_query(F.data.startswith("resy:"))
+async def resolve_do(c: CallbackQuery, bot: Bot):
+    if c.from_user.id not in ADMIN_IDS:
+        return await c.answer("فقط ادمین.", show_alert=True)
+    try:
+        _, i, who = c.data.split(":")
+        i = int(i)
+    except ValueError:
+        return await c.answer()
+    await c.answer()
+    await apply_resolution(c.message, bot, i, who)
+
+
+@router.callback_query(F.data == "resn")
+async def resolve_cancel(c: CallbackQuery):
+    await c.answer("لغو شد")
 
 
 @router.message(Command("deal"))
@@ -1291,7 +1344,10 @@ async def queue(m: Message):
             markup = kb([("✅ واریز تأیید شد", f"adm_ok:{d['id']}"), ("❌ رد رسید", f"adm_no:{d['id']}")])
             text = f"{await deal_text(d)}\n💳 مبلغ مورد انتظار: <b>{money(d['amount'] + d['fee'])}</b>"
         else:
-            markup = None
+            markup = kb(
+                [("🛒 به نفع خریدار", f"res:{d['id']}:buyer"), ("👤 به نفع فروشنده", f"res:{d['id']}:seller")],
+                [("⚖️ نصف‌نصف", f"res:{d['id']}:split")],
+            )
             text = (
                 f"{await deal_text(d)}\n\nدلیل اختلاف: {esc(d['dispute_reason'])}\n"
                 f"/resolve {d['id']} buyer|seller|split"
@@ -1544,7 +1600,12 @@ async def dispute_reason(m: Message, state: FSMContext, bot: Bot):
         return await m.answer("وضعیت معامله اجازه نمی‌ده.")
     await m.answer("اختلاف ثبت شد. پول قفل می‌مونه تا بررسی بشه ⚖️")
     await notify(bot, d["seller_id"], f"⚠️ خریدار برای معامله #{i} اختلاف ثبت کرد:\n{esc(m.text[:1000])}\nتوضیحاتت رو برای پشتیبانی بفرست.")
-    await notify_admins(bot, f"⚠️ اختلاف جدید #{i}\n{await deal_text(d)}\n\nدلیل: {esc(m.text[:1000])}\n\n/resolve {i} buyer|seller|split")
+    await notify_admins(bot, f"⚠️ اختلاف جدید #{i}\n{await deal_text(d)}\n\nدلیل: {esc(m.text[:1000])}\n\n/resolve {i} buyer|seller|split",
+        kb(
+            [("🛒 به نفع خریدار", f"res:{i}:buyer"), ("👤 به نفع فروشنده", f"res:{i}:seller")],
+            [("⚖️ نصف‌نصف", f"res:{i}:split")],
+        ),
+    )
 
 
 @router.callback_query(F.data.startswith("rate:"))
