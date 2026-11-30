@@ -317,11 +317,21 @@ RELAY_STATUSES = ("accepted", "paying", "funded", "delivered", "disputed")
 NOT_CMD = F.func(lambda m: not (getattr(m, "text", None) or "").startswith("/"))  # پیام عادی، نه دستور
 
 
+def _btn(t: str, c: str, style: str = None):
+    """style: primary (آبی) / success (سبز) / danger (قرمز) — دکمه‌ی رنگی تلگرام؛ اگه نسخه‌ی کتابخونه یا اپ نشناسه، دکمه‌ی عادی می‌شه."""
+    if style:
+        try:
+            return InlineKeyboardButton(text=t, callback_data=c, style=style)
+        except Exception:
+            pass
+    return InlineKeyboardButton(text=t, callback_data=c)
+
+
 def kb(*rows):
-    """rows: لیستی از لیست (متن, callback_data)"""
+    """rows: لیستی از لیست (متن, callback_data) یا (متن, callback_data, رنگ)"""
     b = InlineKeyboardBuilder()
     for row in rows:
-        b.row(*[InlineKeyboardButton(text=t, callback_data=c) for t, c in row])
+        b.row(*[_btn(*item) for item in row])
     return b.as_markup()
 
 
@@ -374,11 +384,10 @@ class Relay(StatesGroup):
 # ------------------------------ منو و شروع ------------------------------
 def main_menu():
     return kb(
-        [("🛒 خرید امن (من خریدارم)", "newbuy")],
+        [("🏆 ویترین فروشنده‌های برتر 🏆", "vit:0", "success")],
+        [("🛒 خرید امن (من خریدارم)", "newbuy", "primary")],
         [("➕ معامله جدید (من فروشنده‌ام)", "new")],
-        [("📂 معامله‌های من", "mine")],
-        [("🏆 ویترین فروشنده‌ها", "vit:0"), ("🪪 کارت اعتبار من", "mycard")],
-        [("👑 ویژه شدن در ویترین", "vip"), ("🏪 ثبت چی می‌فروشم", "shop:set")],
+        [("📂 معامله‌های من", "mine"), ("🪪 کارت اعتبار من", "mycard")],
     )
 
 
@@ -517,7 +526,7 @@ async def vip_taken() -> int:
 async def vip_eligible(uid: int):
     u = await get_user(uid)
     if not u or not u["shop_desc"]:
-        return False, "اول بنویس چی می‌فروشی تا خریدارها بدونن با کی طرفن:\n/mystore"
+        return False, "noshop"
     active = vip_active(u)
     sold, _, _ = await seller_stats(uid)
     if sold < VIP_MIN_DEALS and not active:
@@ -708,7 +717,8 @@ async def showcase(x):
     my = await get_user(me)
     my_sold = (await seller_stats(me))[0] if my else 0
     need_shop = bool(my and not my["shop_desc"] and my_sold >= SHOWCASE_MIN_DEALS)
-    nudge = kb([("🏪 ثبت چی می‌فروشم", "shop:set")]) if need_shop else None
+    nudge = kb([("🏪 ثبت چی می‌فروشم", "shop:set", "success")]) if need_shop else None
+    show_vip = my_sold >= 1
     if not rows:
         if need_shop:
             return await msg.answer(
@@ -745,7 +755,10 @@ async def showcase(x):
     if nav:
         buttons.append(nav)
     if need_shop:
-        buttons.append([("🏪 ثبت چی می‌فروشم", "shop:set")])
+        buttons.append([("🏪 ثبت چی می‌فروشم", "shop:set", "success")])
+    if show_vip:
+        lines.append("\n👑 فروشنده‌ای؟ می‌تونی بالای این لیست باشی؛ شرایطش رو با دکمه‌ی پایین ببین.")
+        buttons.append([("👑 بالای ویترین قرار بگیر (شرایط و قیمت)", "vip", "primary")])
     text, markup = "\n".join(lines), kb(*buttons)
     if isinstance(x, CallbackQuery) and page > 0:
         try:
@@ -758,13 +771,15 @@ async def showcase(x):
 # ---- جایگاه ویژه (پولی) ----
 @router.callback_query(F.data == "vip")
 @router.message(Command("vip"))
-async def vip_info(x):
+async def vip_info(x, state: FSMContext):
     msg = x.message if isinstance(x, CallbackQuery) else x
     if isinstance(x, CallbackQuery):
         await x.answer()
     uid = x.from_user.id
     ok, why = await vip_eligible(uid)
     if not ok:
+        if why == "noshop":
+            return await ask_shop(msg, uid, state, then="vip")
         return await msg.answer(why)
     u = await get_user(uid)
     taken = await vip_taken()
@@ -783,11 +798,13 @@ async def vip_info(x):
 
 
 @router.callback_query(F.data == "vip_buy")
-async def vip_buy(c: CallbackQuery):
+async def vip_buy(c: CallbackQuery, state: FSMContext):
     await c.answer()
     uid = c.from_user.id
     ok, why = await vip_eligible(uid)
     if not ok:
+        if why == "noshop":
+            return await ask_shop(c.message, uid, state, then="vip")
         return await c.message.answer(why)
     row = await fetchrow(
         "SELECT id FROM vip_orders WHERE user_id=$1 AND status IN ('pending','paying') ORDER BY id DESC LIMIT 1", uid
@@ -938,18 +955,28 @@ async def save_shop(m: Message, raw: str, state: FSMContext) -> bool:
     if not text:
         await m.answer(err + "\nدوباره بنویس (یا /cancel).")
         return False
+    then = (await state.get_data()).get("then")
     await state.clear()
     await execute("UPDATE users SET shop_desc=$2 WHERE id=$1", m.from_user.id, text)
-    await m.answer(f"✅ ثبت شد: <b>{esc(text)}</b>\nحالا توی پروفایل و ویترین با همین توضیح دیده می‌شی.", reply_markup=main_menu())
+    if then == "vip":
+        await m.answer(f"✅ ثبت شد: <b>{esc(text)}</b>")
+        await vip_info(m, state)
+    else:
+        await m.answer(
+            f"✅ ثبت شد: <b>{esc(text)}</b>\nحالا توی پروفایل و ویترین با همین توضیح دیده می‌شی.",
+            reply_markup=main_menu(),
+        )
     return True
 
 
-async def ask_shop(msg: Message, uid: int, state: FSMContext):
+async def ask_shop(msg: Message, uid: int, state: FSMContext, then: str = None):
     u = await get_user(uid)
     cur = f"\nفعلی: <b>{esc(u['shop_desc'])}</b>\n" if u and u["shop_desc"] else ""
     await state.set_state(ShopDesc.text)
+    await state.update_data(then=then)
+    intro = "برای اینکه خریدارها بدونن با کی طرفن، اول بگو چی می‌فروشی.\n" if then == "vip" else ""
     await msg.answer(
-        "🏪 <b>چی می‌فروشی؟</b>\n"
+        f"{intro}🏪 <b>چی می‌فروشی؟</b>\n"
         "فقط همین‌جا تایپ کن و بفرست؛ بقیه‌ش با من.\n"
         "مثال: اکانت و آیتم بازی کالاف\n"
         f"{cur}\n(یوزرنیم، لینک و شماره‌ی تماس ننویس.)"
@@ -2524,8 +2551,6 @@ USER_COMMANDS = [
     ("start", "شروع / منوی اصلی"),
     ("card", "کارت اعتبار من"),
     ("sellers", "ویترین فروشنده‌ها"),
-    ("vip", "ویژه شدن در ویترین"),
-    ("mystore", "ثبت اینکه چی می‌فروشی"),
     ("buy", "خرید امن (من خریدارم)"),
     ("new", "ساخت معامله (من فروشنده‌ام)"),
     ("mydeals", "معامله‌های من"),
