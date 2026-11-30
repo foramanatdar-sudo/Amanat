@@ -13,18 +13,25 @@ import csv
 import html
 import io
 import logging
+import math
 import os
+import re
 import time
 from datetime import datetime, timedelta
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except ImportError:  # اگه Pillow نصب نباشه، کارت اعتبار به‌صورت متنی ارسال می‌شه
+    Image = ImageDraw = ImageFont = None
 
 import asyncpg
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ContentType, ParseMode
-from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.filters import Command, CommandObject, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -56,6 +63,12 @@ EXPORT_HOUR = int(os.getenv("EXPORT_HOUR", "2"))   # ساعت ارسال خرو�
 TZ = ZoneInfo("Asia/Tehran")
 CHANNEL = os.getenv("REQUIRED_CHANNEL", "@amanatdarr")  # کانال عضویت اجباری؛ خالی = غیرفعال
 CHANNEL_URL = f"https://t.me/{CHANNEL.lstrip('@')}"
+# ویترین فروشنده‌ها و جایگاه ویژه (پولی)
+VIP_PRICE = int(os.getenv("VIP_PRICE", "500000"))            # تومان برای هر دوره
+VIP_DAYS = int(os.getenv("VIP_DAYS", "30"))                  # طول هر دوره
+VIP_SLOTS = int(os.getenv("VIP_SLOTS", "5"))                 # حداکثر جایگاه ویژه‌ی همزمان
+VIP_MIN_DEALS = int(os.getenv("VIP_MIN_DEALS", "3"))         # حداقل فروش موفق برای خرید جایگاه
+SHOWCASE_MIN_DEALS = int(os.getenv("SHOWCASE_MIN_DEALS", "1"))  # حداقل فروش موفق برای دیده‌شدن در ویترین
 
 logging.basicConfig(level=logging.INFO)
 router = Router()
@@ -91,6 +104,17 @@ CREATE TABLE IF NOT EXISTS meta(
 );
 ALTER TABLE deals ADD COLUMN IF NOT EXISTS completed_at BIGINT;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS joined_at BIGINT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS featured_until BIGINT;
+CREATE TABLE IF NOT EXISTS vip_orders(
+    id BIGSERIAL PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    amount BIGINT NOT NULL,
+    days INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    created_at BIGINT,
+    decided_at BIGINT
+);
+CREATE INDEX IF NOT EXISTS vip_orders_user_idx ON vip_orders(user_id);
 CREATE INDEX IF NOT EXISTS deals_seller_idx ON deals(seller_id);
 CREATE INDEX IF NOT EXISTS deals_buyer_idx ON deals(buyer_id);
 CREATE INDEX IF NOT EXISTS deals_status_idx ON deals(status);
@@ -274,7 +298,12 @@ class Dispute(StatesGroup):
 
 # ------------------------------ منو و شروع ------------------------------
 def main_menu():
-    return kb([("➕ معامله جدید (فروشنده)", "new")], [("📂 معامله‌های من", "mine")])
+    return kb(
+        [("➕ معامله جدید (فروشنده)", "new")],
+        [("📂 معامله‌های من", "mine")],
+        [("🏆 ویترین فروشنده‌ها", "vit:0"), ("🪪 کارت اعتبار من", "mycard")],
+        [("👑 ویژه شدن در ویترین", "vip")],
+    )
 
 
 @router.message(CommandStart())
@@ -286,6 +315,8 @@ async def start(m: Message, command: CommandObject, state: FSMContext, bot: Bot)
     if m.from_user.id in ADMIN_IDS:
         await set_admin_menu(bot, m.from_user.id)  # منوی همبرگری ادمین (بعد از اولین /start فعال می‌شه)
     arg = command.args or ""
+    if arg.startswith("seller_") and arg[7:].isdigit():
+        return await show_seller(m, int(arg[7:]))
     if arg.startswith("deal_") and arg[5:].isdigit():
         d = await get_deal(int(arg[5:]))
         if not d:
@@ -307,6 +338,442 @@ async def start(m: Message, command: CommandObject, state: FSMContext, bot: Bot)
         "سلام 👋\nاینجا معامله‌ی امن انجام می‌دی: پول پیش بات امانت می‌مونه تا خریدار تحویل رو تأیید کنه.",
         reply_markup=main_menu(),
     )
+
+
+# ------------------------------ ویترین فروشنده‌ها، کارت اعتبار و جایگاه ویژه ------------------------------
+_START_ARG = re.compile(r"(deal|seller)_\d{1,15}")
+SHOWCASE_PER_PAGE = 8
+
+
+class VipReceipt(StatesGroup):
+    wait = State()
+
+
+def valid_start_arg(a: str) -> bool:
+    return bool(_START_ARG.fullmatch(a or ""))
+
+
+def vip_active(u) -> bool:
+    return bool(u and u["featured_until"] and u["featured_until"] > time.time())
+
+
+async def seller_stats(uid: int):
+    """آمار فروشنده: تعداد فروش موفق، میانگین امتیازی که خریدارها دادن، تعداد رأی."""
+    r = await fetchrow(
+        "SELECT COUNT(DISTINCT d.id) AS sold, COALESCE(AVG(r.score),0)::float AS rating, COUNT(r.score) AS votes "
+        "FROM deals d LEFT JOIN ratings r ON r.deal_id=d.id AND r.target_id=d.seller_id "
+        "WHERE d.seller_id=$1 AND d.status='completed'",
+        uid,
+    )
+    return r["sold"], float(r["rating"]), r["votes"]
+
+
+async def showcase_rows(page: int):
+    # ترتیب: اول جایگاه‌های ویژه، بعد امتیاز (با وزن‌دهی که یک رأی ۵ از ۵ نفر اول نشه)، بعد تعداد فروش
+    return await fetch(
+        "SELECT u.id, u.username, u.featured_until, COUNT(DISTINCT d.id) AS sold, "
+        "COALESCE(AVG(r.score),0)::float AS rating, COUNT(r.score) AS votes "
+        "FROM users u JOIN deals d ON d.seller_id=u.id AND d.status='completed' "
+        "LEFT JOIN ratings r ON r.deal_id=d.id AND r.target_id=u.id "
+        "WHERE u.banned=0 AND u.username IS NOT NULL "
+        "GROUP BY u.id HAVING COUNT(DISTINCT d.id) >= $1 "
+        "ORDER BY (COALESCE(u.featured_until,0) > $2) DESC, "
+        "((COALESCE(SUM(r.score),0) + 12.0) / (COUNT(r.score) + 3)) DESC, COUNT(DISTINCT d.id) DESC, u.id "
+        "LIMIT $3 OFFSET $4",
+        SHOWCASE_MIN_DEALS,
+        int(time.time()),
+        SHOWCASE_PER_PAGE + 1,
+        page * SHOWCASE_PER_PAGE,
+    )
+
+
+async def vip_taken() -> int:
+    return await fetchval("SELECT COUNT(*) FROM users WHERE featured_until > $1", int(time.time()))
+
+
+async def vip_eligible(uid: int):
+    u = await get_user(uid)
+    if not u or not u["username"]:
+        return False, "برای ویژه شدن باید توی تلگرام یوزرنیم (@username) داشته باشی."
+    active = vip_active(u)
+    sold, _, _ = await seller_stats(uid)
+    if sold < VIP_MIN_DEALS and not active:
+        return False, (
+            f"برای ویژه شدن حداقل {VIP_MIN_DEALS} فروش موفق لازمه (الان {sold} تا داری). "
+            "این شرط برای اعتماد خریدارهاست."
+        )
+    if not active and await vip_taken() >= VIP_SLOTS:
+        return False, "ظرفیت جایگاه‌های ویژه فعلاً پره. وقتی یکی تموم شد دوباره /vip رو بزن."
+    return True, ""
+
+
+# ---- ساخت تصویر کارت اعتبار (فقط حروف لاتین و عدد؛ نیازی به فونت فارسی نداره) ----
+def _font(size: int, bold: bool = False):
+    try:
+        return ImageFont.truetype("DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf", size)
+    except Exception:
+        pass
+    try:
+        return ImageFont.load_default(size=size)  # Pillow >= 10.1: فونت داخلی با اندازه‌ی دلخواه
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _star(d, cx, cy, r, fill):
+    pts = []
+    for i in range(10):
+        ang = -math.pi / 2 + i * math.pi / 5
+        rad = r if i % 2 == 0 else r * 0.45
+        pts.append((cx + rad * math.cos(ang), cy + rad * math.sin(ang)))
+    d.polygon(pts, fill=fill)
+
+
+def make_card_png(username: str, sold: int, rating: float, votes: int, featured: bool, since: str, bot_username: str):
+    if Image is None:
+        return None
+    W, H, M = 1012, 638, 28
+    c1, c2 = ((64, 46, 6), (200, 152, 40)) if featured else ((16, 28, 66), (92, 46, 142))
+    card = Image.new("RGB", (W, H))
+    g = ImageDraw.Draw(card)
+    for y in range(H):
+        t = y / (H - 1)
+        g.line([(0, y), (W, y)], fill=tuple(int(c1[i] + (c2[i] - c1[i]) * t) for i in range(3)))
+    over = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    o = ImageDraw.Draw(over)
+    o.ellipse((W - 380, -170, W + 120, 330), fill=(255, 255, 255, 26))
+    o.ellipse((W - 600, 300, W - 80, 820), fill=(255, 255, 255, 16))
+    card = Image.alpha_composite(card.convert("RGBA"), over).convert("RGB")
+    d = ImageDraw.Draw(card, "RGBA")
+    white, soft = (255, 255, 255, 255), (255, 255, 255, 190)
+
+    d.text((56, 44), "AMANATDAR", font=_font(40, True), fill=white)
+    d.text((58, 94), "SECURE ESCROW", font=_font(22), fill=soft)
+
+    label = "FEATURED SELLER" if featured else ("VERIFIED SELLER" if sold else "NEW SELLER")
+    lf = _font(26, True)
+    lw = d.textlength(label, font=lf)
+    x0 = W - 56 - lw - 44
+    d.rounded_rectangle((x0, 44, W - 56, 96), radius=26, fill=(255, 214, 100, 255) if featured else (255, 255, 255, 44))
+    d.text((x0 + 22, 56), label, font=lf, fill=(70, 46, 0, 255) if featured else white)
+
+    d.rounded_rectangle((56, 160, 176, 250), radius=14, fill=(232, 196, 110, 255))
+    for yy in (190, 220):
+        d.line([(56, yy), (176, yy)], fill=(176, 134, 56, 255), width=2)
+    d.line([(116, 160), (116, 250)], fill=(176, 134, 56, 255), width=2)
+
+    nf = _font(118, True)
+    d.text((56, 262), str(sold), font=nf, fill=white)
+    nw = d.textlength(str(sold), font=nf)
+    d.text((56 + nw + 26, 340), "SUCCESSFUL DEALS", font=_font(30, True), fill=soft)
+
+    filled = int(round(rating)) if votes else 0
+    for i in range(5):
+        _star(d, 82 + i * 62, 466, 26, (255, 214, 90, 255) if i < filled else (255, 255, 255, 64))
+    txt = f"{rating:.1f} / 5  ({votes} reviews)" if votes else "NO REVIEWS YET"
+    d.text((56 + 5 * 62 + 14, 450), txt, font=_font(28), fill=soft)
+
+    size = 54
+    name = f"@{username}"
+    while size > 28 and d.textlength(name, font=_font(size, True)) > W - 112:
+        size -= 4
+    d.text((56, 520), name, font=_font(size, True), fill=white)
+
+    ff = _font(24)
+    d.text((56, 592), f"t.me/{bot_username}", font=ff, fill=soft)
+    if since:
+        s = f"MEMBER SINCE {since}"
+        d.text((W - 56 - d.textlength(s, font=ff), 592), s, font=ff, fill=soft)
+
+    mask = Image.new("L", (W, H), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, W - 1, H - 1), radius=40, fill=255)
+    out = Image.new("RGB", (W + 2 * M, H + 2 * M), (14, 14, 20))
+    out.paste(card, (M, M), mask)
+    buf = io.BytesIO()
+    out.save(buf, "PNG", optimize=True)
+    return buf.getvalue()
+
+
+# ---- پروفایل و کارت ----
+async def show_seller(msg: Message, uid: int):
+    u = await get_user(uid)
+    if not u or u["banned"]:
+        return await msg.answer("این فروشنده پیدا نشد.")
+    sold, rating, votes = await seller_stats(uid)
+    uname = f"@{esc(u['username'])}" if u["username"] else esc(u["name"])
+    badge = "👑 فروشنده‌ی ویژه (جایگاه پولی)\n" if vip_active(u) else ""
+    rate_txt = f"⭐ {rating:.1f} از {votes} رأی" if votes else "هنوز امتیازی ندارد"
+    since = fmt_ts(u["joined_at"])[:10]
+    text = (
+        f"🪪 <b>پروفایل فروشنده</b>\n{badge}{uname}\n"
+        f"✅ {sold} فروش موفق\n{rate_txt}\n"
+        + (f"📅 عضو از {since}\n" if since != "-" else "")
+        + "\n🔒 برای خرید امن از این فروشنده، ازش بخواه معامله‌ی ضمانتی بسازه و لینکش رو برات بفرسته؛ "
+        "پولت تا وقتی خودت تأیید نکنی به او نمی‌رسه."
+    )
+    markup = None
+    if u["username"]:
+        b = InlineKeyboardBuilder()
+        b.row(InlineKeyboardButton(text="💬 پیام به فروشنده", url=f"https://t.me/{u['username']}"))
+        markup = b.as_markup()
+    await msg.answer(text, reply_markup=markup)
+
+
+@router.callback_query(F.data.startswith("seller:"))
+async def seller_cb(c: CallbackQuery):
+    await c.answer()
+    try:
+        uid = int(c.data.split(":")[1])
+    except ValueError:
+        return
+    await show_seller(c.message, uid)
+
+
+@router.callback_query(F.data == "mycard")
+@router.message(Command("card"))
+async def my_card(x, bot: Bot):
+    msg = x.message if isinstance(x, CallbackQuery) else x
+    if isinstance(x, CallbackQuery):
+        await x.answer()
+    uid = x.from_user.id
+    u = await get_user(uid)
+    if not u or not u["username"]:
+        return await msg.answer("برای ساخت کارت اعتبار باید توی تلگرام یوزرنیم (@username) داشته باشی. از تنظیمات تلگرام یکی بساز و دوباره بزن.")
+    sold, rating, votes = await seller_stats(uid)
+    if sold == 0:
+        return await msg.answer("کارت اعتبارت بعد از اولین فروش موفقت ساخته می‌شه 🪪")
+    me = await bot.get_me()
+    link = f"https://t.me/{me.username}?start=seller_{uid}"
+    rate_txt = f"⭐ {rating:.1f} ({votes} رأی)" if votes else "هنوز رأیی نگرفتی"
+    caption = (
+        f"🪪 <b>کارت اعتبار شما</b>\n✅ {sold} فروش موفق | {rate_txt}\n\n"
+        f"🔗 لینک پروفایل اختصاصی:\n{link}\n\n"
+        "این کارت و لینک رو توی پیج، کانال و بایو بذار تا مشتری‌هات با خیال راحت از طریق ضمانت خرید کنن."
+    )
+    png = None
+    try:
+        since = datetime.fromtimestamp(u["joined_at"], TZ).strftime("%Y-%m") if u["joined_at"] else ""
+        png = make_card_png(u["username"], sold, rating, votes, vip_active(u), since, me.username)
+    except Exception as e:
+        logging.exception("card render failed: %s", e)
+    if png:
+        await msg.answer_photo(BufferedInputFile(png, filename="credit-card.png"), caption=caption)
+    else:
+        await msg.answer(caption)
+
+
+# ---- ویترین ----
+@router.callback_query(F.data.startswith("vit:"))
+@router.message(Command("sellers"))
+async def showcase(x):
+    page = 0
+    if isinstance(x, CallbackQuery):
+        await x.answer()
+        msg = x.message
+        try:
+            page = max(0, int(x.data.split(":")[1]))
+        except ValueError:
+            page = 0
+    else:
+        msg = x
+    rows = await showcase_rows(page)
+    has_next = len(rows) > SHOWCASE_PER_PAGE
+    rows = rows[:SHOWCASE_PER_PAGE]
+    if not rows:
+        return await msg.answer("هنوز فروشنده‌ای با سابقه‌ی کافی توی ویترین نیست.")
+    now = time.time()
+    lines = [
+        "🏆 <b>ویترین فروشنده‌ها</b>",
+        "فروشنده‌هایی که معامله‌ی موفق ثبت‌شده دارن. 👑 یعنی جایگاه ویژه (پولی)؛ امتیاز واقعی همیشه کنار اسمشونه.\n",
+    ]
+    buttons = []
+    for n, r in enumerate(rows, page * SHOWCASE_PER_PAGE + 1):
+        vip = bool(r["featured_until"] and r["featured_until"] > now)
+        rate_txt = f"⭐ {r['rating']:.1f} ({r['votes']})" if r["votes"] else "⭐ بدون امتیاز"
+        lines.append(f"{n}. {'👑 ' if vip else ''}@{esc(r['username'])} — ✅ {r['sold']} | {rate_txt}")
+        buttons.append([(f"{'👑 ' if vip else ''}{n}. @{r['username']}", f"seller:{r['id']}")])
+    nav = []
+    if page > 0:
+        nav.append(("⬅️ قبلی", f"vit:{page - 1}"))
+    if has_next:
+        nav.append(("بعدی ➡️", f"vit:{page + 1}"))
+    if nav:
+        buttons.append(nav)
+    text, markup = "\n".join(lines), kb(*buttons)
+    if isinstance(x, CallbackQuery) and page > 0:
+        try:
+            return await msg.edit_text(text, reply_markup=markup)
+        except Exception:
+            pass
+    await msg.answer(text, reply_markup=markup)
+
+
+# ---- جایگاه ویژه (پولی) ----
+@router.callback_query(F.data == "vip")
+@router.message(Command("vip"))
+async def vip_info(x):
+    msg = x.message if isinstance(x, CallbackQuery) else x
+    if isinstance(x, CallbackQuery):
+        await x.answer()
+    uid = x.from_user.id
+    ok, why = await vip_eligible(uid)
+    if not ok:
+        return await msg.answer(why)
+    u = await get_user(uid)
+    taken = await vip_taken()
+    status = ""
+    if vip_active(u):
+        status = f"\n✅ جایگاه ویژه‌ات تا {fmt_ts(u['featured_until'])} فعاله؛ تمدید از انتهای مدت فعلی حساب می‌شه.\n"
+    await msg.answer(
+        "👑 <b>جایگاه ویژه در ویترین</b>\n\n"
+        "فروشنده‌ی ویژه بالای لیست ویترین و با نشان 👑 نمایش داده می‌شه و پروفایل و کارت اعتبارش طلایی می‌شه.\n\n"
+        f"💰 قیمت: <b>{money(VIP_PRICE)}</b> برای {VIP_DAYS} روز\n"
+        f"🎟 ظرفیت: {VIP_SLOTS} جایگاه همزمان (الان {taken} تا پره)\n"
+        "ℹ️ نشان 👑 همیشه مشخص می‌کنه جایگاه پولیه و امتیاز واقعی شما همچنان کنار اسمتون نمایش داده می‌شه."
+        f"{status}",
+        reply_markup=kb([("💳 پرداخت و فعال‌سازی", "vip_buy")]),
+    )
+
+
+@router.callback_query(F.data == "vip_buy")
+async def vip_buy(c: CallbackQuery):
+    await c.answer()
+    uid = c.from_user.id
+    ok, why = await vip_eligible(uid)
+    if not ok:
+        return await c.message.answer(why)
+    row = await fetchrow(
+        "SELECT id FROM vip_orders WHERE user_id=$1 AND status IN ('pending','paying') ORDER BY id DESC LIMIT 1", uid
+    )
+    oid = row["id"] if row else await fetchval(
+        "INSERT INTO vip_orders(user_id, amount, days, status, created_at) VALUES($1,$2,$3,'pending',$4) RETURNING id",
+        uid,
+        VIP_PRICE,
+        VIP_DAYS,
+        int(time.time()),
+    )
+    await c.message.answer(
+        f"👑 سفارش ویژه #{oid}\n\n💳 مبلغ: <b>{money(VIP_PRICE)}</b>\n{esc(PAY_INFO)}\n\n"
+        f"⚠️ کد سفارش <b>V{oid}</b> رو همراه رسید بنویس.\n"
+        "بعد از واریز دکمه‌ی زیر رو بزن و عکس رسید رو بفرست.",
+        reply_markup=kb([("💳 واریز کردم (ارسال رسید)", f"vip_paid:{oid}")]),
+    )
+
+
+@router.callback_query(F.data.startswith("vip_paid:"))
+async def vip_paid(c: CallbackQuery, state: FSMContext):
+    oid = int(c.data.split(":")[1])
+    o = await fetchrow("SELECT * FROM vip_orders WHERE id=$1", oid)
+    if not o or o["user_id"] != c.from_user.id or o["status"] not in ("pending", "paying"):
+        return await c.answer("امکان‌پذیر نیست.", show_alert=True)
+    await state.set_state(VipReceipt.wait)
+    await state.update_data(order_id=oid)
+    await c.message.answer("📸 عکس رسید واریز رو بفرست:")
+    await c.answer()
+
+
+async def submit_vip_receipt(m: Message, bot: Bot, oid: int):
+    res = await execute(
+        "UPDATE vip_orders SET status='paying' WHERE id=$1 AND user_id=$2 AND status IN ('pending','paying')",
+        oid,
+        m.from_user.id,
+    )
+    if res != "UPDATE 1":
+        return await m.answer("این سفارش دیگه فعال نیست.")
+    o = await fetchrow("SELECT * FROM vip_orders WHERE id=$1", oid)
+    await m.answer("رسید دریافت شد. بعد از تأیید ادمین، جایگاه ویژه‌ات فعال می‌شه ⏳")
+    text = (
+        f"👑 رسید سفارش ویژه #{oid}\nکاربر: {await user_tag(m.from_user.id)} (<code>{m.from_user.id}</code>)\n"
+        f"مبلغ مورد انتظار: <b>{money(o['amount'])}</b> | {o['days']} روز"
+    )
+    markup = kb([("✅ تأیید و فعال‌سازی", f"vip_ok:{oid}"), ("❌ رد رسید", f"vip_no:{oid}")])
+    delivered = 0
+    for aid in ADMIN_IDS:
+        try:
+            await m.copy_to(aid)
+        except Exception as e:
+            logging.warning("copy vip receipt to admin failed: %s", e)
+        if await notify(bot, aid, text, markup):
+            delivered += 1
+    if not delivered:
+        logging.error("vip receipt %s reached NO admin; every admin must /start the bot once", oid)
+
+
+@router.message(VipReceipt.wait, F.content_type.in_({ContentType.PHOTO, ContentType.DOCUMENT}))
+async def vip_got_receipt(m: Message, state: FSMContext, bot: Bot):
+    oid = (await state.get_data())["order_id"]
+    await state.clear()
+    await submit_vip_receipt(m, bot, oid)
+
+
+@router.message(VipReceipt.wait)
+async def vip_receipt_wrong(m: Message):
+    await m.answer("لطفا فقط عکس رسید رو بفرست. (برای لغو: /cancel)")
+
+
+async def has_pending_vip(m: Message) -> bool:
+    """کاربر سفارش ویژه‌ی منتظر رسید داره و معامله‌ی منتظر واریز ندارد (تا رسیدها قاطی نشن)."""
+    if not m.from_user:
+        return False
+    if not await fetchval("SELECT id FROM vip_orders WHERE user_id=$1 AND status IN ('pending','paying') LIMIT 1", m.from_user.id):
+        return False
+    return await fetchval("SELECT id FROM deals WHERE buyer_id=$1 AND status IN ('accepted','paying') LIMIT 1", m.from_user.id) is None
+
+
+@router.message(
+    StateFilter(None),
+    F.chat.type == "private",
+    F.content_type.in_({ContentType.PHOTO, ContentType.DOCUMENT}),
+    has_pending_vip,
+)
+async def vip_receipt_direct(m: Message, bot: Bot):
+    """رسید ویژه بدون زدن دکمه (یا بعد از ری‌استارت) رسیده."""
+    row = await fetchrow(
+        "SELECT id FROM vip_orders WHERE user_id=$1 AND status IN ('pending','paying') ORDER BY id DESC LIMIT 1",
+        m.from_user.id,
+    )
+    await submit_vip_receipt(m, bot, row["id"])
+
+
+@router.callback_query(F.data.startswith("vip_ok:"))
+async def vip_ok(c: CallbackQuery, bot: Bot):
+    if c.from_user.id not in ADMIN_IDS:
+        return await c.answer("فقط ادمین.", show_alert=True)
+    oid = int(c.data.split(":")[1])
+    now = int(time.time())
+    o = await fetchrow(
+        "UPDATE vip_orders SET status='paid', decided_at=$2 WHERE id=$1 AND status='paying' RETURNING user_id, days",
+        oid,
+        now,
+    )
+    if not o:
+        return await c.answer("وضعیت سفارش عوض شده.", show_alert=True)
+    until = await fetchval(
+        "UPDATE users SET featured_until = GREATEST(COALESCE(featured_until,0), $2::bigint) + $3::bigint * 86400 "
+        "WHERE id=$1 RETURNING featured_until",
+        o["user_id"],
+        now,
+        o["days"],
+    )
+    await c.message.answer(f"سفارش ویژه #{oid} تأیید شد ✅ (فعال تا {fmt_ts(until)})")
+    await notify(bot, o["user_id"], f"👑 جایگاه ویژه‌ات فعال شد! تا {fmt_ts(until)} بالای ویترین هستی.\nکارت اعتبار طلایی‌ات: /card")
+    await c.answer()
+
+
+@router.callback_query(F.data.startswith("vip_no:"))
+async def vip_no(c: CallbackQuery, bot: Bot):
+    if c.from_user.id not in ADMIN_IDS:
+        return await c.answer("فقط ادمین.", show_alert=True)
+    oid = int(c.data.split(":")[1])
+    o = await fetchrow(
+        "UPDATE vip_orders SET status='rejected', decided_at=$2 WHERE id=$1 AND status='paying' RETURNING user_id",
+        oid,
+        int(time.time()),
+    )
+    if not o:
+        return await c.answer("وضعیت سفارش عوض شده.", show_alert=True)
+    await c.message.answer(f"سفارش ویژه #{oid} رد شد.")
+    await notify(bot, o["user_id"], f"❌ رسید سفارش ویژه #{oid} تأیید نشد. اگه اشتباهی شده، دوباره از /vip شروع کن.")
+    await c.answer()
 
 
 @router.message(Command("cancel"))
@@ -603,6 +1070,7 @@ HELP_ADMIN = (
     "/ban <code>id یا @username</code> — مسدود کردن\n"
     "/unban <code>id یا @username</code> — رفع مسدودی\n"
     "/banned — لیست مسدودها\n"
+    "/setvip <code>id یا @username</code> <code>روز</code> — ویژه کردن دستی (۰ = برداشتن)\n"
     "/export — خروجی CSV همین الان\n\n"
     f"خروجی خودکار هر روز ساعت {EXPORT_HOUR:02d}:00 به وقت ایران ارسال می‌شه."
 )
@@ -676,7 +1144,7 @@ class JoinMiddleware(BaseMiddleware):
         else:
             arg = ""
             parts = (event.text or "").split(maxsplit=1)
-            if len(parts) == 2 and parts[0].startswith("/start") and parts[1].startswith("deal_") and parts[1][5:].isdigit():
+            if len(parts) == 2 and parts[0].startswith("/start") and valid_start_arg(parts[1]):
                 arg = parts[1]  # لینک معامله حفظ می‌شه تا بعد از عضویت ادامه پیدا کنه
             await event.answer(text, reply_markup=join_kb(arg))
         return None
@@ -692,7 +1160,7 @@ async def check_join(c: CallbackQuery, bot: Bot):
         return await c.answer("هنوز عضو کانال نشدی ❗️ اول عضو شو، بعد دوباره بزن.", show_alert=True)
     await c.answer("✅ عضویتت تأیید شد")
     arg = c.data.partition(":")[2]
-    if arg.startswith("deal_") and arg[5:].isdigit():
+    if valid_start_arg(arg):
         me = await bot.get_me()
         b = InlineKeyboardBuilder()
         b.row(InlineKeyboardButton(text="➡️ ادامه‌ی معامله", url=f"https://t.me/{me.username}?start={arg}"))
@@ -905,6 +1373,29 @@ async def unban_cmd(m: Message, command: CommandObject):
         return await m.answer("کاربر پیدا نشد.\nفرمت: /unban id یا @username")
     await execute("UPDATE users SET banned=0 WHERE id=$1", u["id"])
     await m.answer(f"✅ مسدودی کاربر <code>{u['id']}</code> برداشته شد.")
+
+
+@admin_router.message(Command("setvip"))
+async def setvip_cmd(m: Message, command: CommandObject, bot: Bot):
+    parts = (command.args or "").split()
+    if len(parts) != 2 or not parts[1].isdigit():
+        return await m.answer("فرمت: /setvip id یا @username روز\nمثال: /setvip @ali 30  |  برای برداشتن: /setvip @ali 0")
+    u = await find_user(parts[0])
+    if not u:
+        return await m.answer("کاربر پیدا نشد.")
+    days = int(parts[1])
+    if days == 0:
+        await execute("UPDATE users SET featured_until=NULL WHERE id=$1", u["id"])
+        return await m.answer("جایگاه ویژه برداشته شد.")
+    until = await fetchval(
+        "UPDATE users SET featured_until = GREATEST(COALESCE(featured_until,0), $2::bigint) + $3::bigint * 86400 "
+        "WHERE id=$1 RETURNING featured_until",
+        u["id"],
+        int(time.time()),
+        days,
+    )
+    await m.answer(f"✅ کاربر <code>{u['id']}</code> تا {fmt_ts(until)} ویژه شد.")
+    await notify(bot, u["id"], f"👑 جایگاه ویژه‌ات فعال شد! تا {fmt_ts(until)} بالای ویترین هستی.")
 
 
 @admin_router.message(Command("banned"))
@@ -1134,6 +1625,9 @@ async def reminder_loop(bot: Bot):
 # ---- منوی همبرگری (لیست دستورهای تلگرام) ----
 USER_COMMANDS = [
     ("start", "شروع / منوی اصلی"),
+    ("card", "کارت اعتبار من"),
+    ("sellers", "ویترین فروشنده‌ها"),
+    ("vip", "ویژه شدن در ویترین"),
     ("new", "ساخت معامله‌ی جدید (فروشنده)"),
     ("mydeals", "معامله‌های من"),
     ("cancel", "لغو مرحله‌ی جاری"),
@@ -1147,6 +1641,7 @@ ADMIN_COMMANDS = [
     ("ban", "مسدود کردن کاربر"),
     ("unban", "رفع مسدودی کاربر"),
     ("banned", "لیست مسدودها"),
+    ("setvip", "ویژه کردن یا برداشتن ویژه"),
     ("export", "خروجی CSV همین الان"),
     ("admin", "راهنمای دستورهای مدیریت"),
 ]
