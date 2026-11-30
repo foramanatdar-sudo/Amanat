@@ -1,1 +1,4 @@
-
+aiogram>=3.4
+asyncpg>=0.29
+aiohttp-socks>=0.8
+tzdata
